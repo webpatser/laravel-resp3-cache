@@ -2,7 +2,6 @@
 
 namespace Resp3\Laravel\Connections;
 
-use BadMethodCallException;
 use Closure;
 use Illuminate\Redis\Connections\Connection;
 use Illuminate\Redis\Events\CommandExecuted;
@@ -105,7 +104,7 @@ class Resp3Connection extends Connection
      * Build a fresh Resp3Client for a subscribe loop. Read timeout is dropped
      * to zero so the socket blocks forever between messages.
      */
-    private function newSubscribeClient(): \Resp3\Laravel\Client\Resp3Client
+    protected function newSubscribeClient(): Resp3ClientInterface
     {
         $cfg = $this->config;
         $tls = (($cfg['scheme'] ?? '') === 'tls') || (bool) ($cfg['ssl'] ?? false);

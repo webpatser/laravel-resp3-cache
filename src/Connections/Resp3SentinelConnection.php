@@ -2,11 +2,11 @@
 
 namespace Resp3\Laravel\Connections;
 
+use Resp3\Laravel\Client\Resp3ClientInterface;
 use Resp3\Laravel\Cluster\CommandClassifier;
 use Resp3\Laravel\Sentinel\NoReplicasAvailableException;
 use Resp3\Laravel\Sentinel\Resp3SentinelClient;
 use Resp3\Laravel\Sentinel\Resp3SentinelReplicaPool;
-use Resp3\Laravel\Sentinel\SentinelDiscovery;
 
 /**
  * Sentinel-managed Connection. Looks identical to a single-node
@@ -70,7 +70,7 @@ class Resp3SentinelConnection extends Resp3Connection
      * subscribe loop also benefits from re-discovery on connection failure.
      * The new client opens a fresh socket; the original is unaffected.
      */
-    protected function newSubscribeClient(): Resp3SentinelClient
+    protected function newSubscribeClient(): Resp3ClientInterface
     {
         // Re-use the same discovery instance so all sentinel queries hit the
         // same seed pool. The new wrapper opens its own data-plane socket.
