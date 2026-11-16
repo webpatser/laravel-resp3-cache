@@ -9,6 +9,14 @@ minor and are called out in the entry.
 
 ### Fixed
 
+- Sentinel connections: pub/sub subscriptions now go to the current master.
+  `Resp3Connection::newSubscribeClient()` was private, so the sentinel
+  override never ran and subscriptions used the configured host.
+- `Cache::store('resp3')->tags()` works: the store returns its own tagged
+  cache and tag set (same tag key format as Laravel's Redis tags), so
+  `flush()`, `flushStale()` and `cache:prune-stale-tags` no longer throw
+  `UnhandledMatchError`, and a tag flush also drops the client-side cached
+  copies. On a cluster, stale-tag pruning only sees tags on one node.
 - `Resp3Lock::refresh()` declared a typed `?int $seconds` parameter, which
   is incompatible with the untyped `RedisLock::refresh($seconds = null)` on
   Laravel 12 and 13 and caused a fatal error when the class was loaded. The
