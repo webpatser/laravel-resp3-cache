@@ -5,6 +5,8 @@ namespace Resp3\Laravel\Cache;
 use BadMethodCallException;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Redis\Connections\Connection;
+use Illuminate\Support\LazyCollection;
+use Illuminate\Support\Str;
 use Resp3\Laravel\Client\Resp3ClientInterface;
 use Resp3\Laravel\Client\ServerCapabilities;
 use Resp3\Laravel\Client\ServerException;
@@ -27,6 +29,8 @@ use Resp3\Laravel\Tracking\TrackingConfig;
  * - add(): plain `SET key value EX ttl NX` instead of a Lua script.
  * - lock(): Resp3Lock, which releases with DELEX and refreshes with SET IFEQ.
  * - putIfEquals(): compare-and-set with `SET ... IFEQ`.
+ * - tags(): Resp3TaggedCache and Resp3TagSet, Laravel's tag key format on
+ *   the resp3 connection API (the inherited ones only know phpredis/predis).
  *
  * When a feature command is answered with "unknown command" or a command NOPERM (an
  * ACL or a proxy hiding it), the feature is disabled on that connection and
@@ -344,6 +348,98 @@ class Resp3Store extends RedisStore
                 $this->forgetLocally($key);
             }
         }
+    }
+
+    /**
+     * Tagged cache built on the resp3 connection API. Keeps Laravel's tag
+     * key format, so tag sets written by a phpredis or predis store remain
+     * readable.
+     */
+    public function tags($names)
+    {
+        if (!$this->connection() instanceof Resp3Connection) {
+            return parent::tags(...func_get_args());
+        }
+
+        return new Resp3TaggedCache(
+            $this, new Resp3TagSet($this, is_array($names) ? $names : func_get_args())
+        );
+    }
+
+    /**
+     * Delete unprefixed cache keys: one DEL per hash slot on a cluster, one
+     * DEL otherwise, then drop the client-side copies.
+     *
+     * @internal Used by Resp3TaggedCache::flush().
+     * @param  list<string>  $keys
+     */
+    public function forgetKeys(array $keys): void
+    {
+        if ($keys === []) {
+            return;
+        }
+
+        $connection = $this->connection();
+        $prefixed = array_map(fn ($key) => $this->prefix.$key, $keys);
+
+        try {
+            if ($connection instanceof Resp3ClusterConnection) {
+                $bySlot = [];
+                foreach ($prefixed as $key) {
+                    $bySlot[CRC16::slot($key)][] = $key;
+                }
+                foreach ($bySlot as $slotKeys) {
+                    $connection->del(...$slotKeys);
+                }
+            } else {
+                $connection->del(...$prefixed);
+            }
+        } finally {
+            if ($this->tracking !== null) {
+                $this->forgetLocally(...$keys);
+            }
+        }
+    }
+
+    /**
+     * Names of the tags in use, found with SCAN MATCH on Laravel's tag key
+     * format. On a cluster SCAN reaches one node only, so stale entries of
+     * tags on other nodes are not pruned by cache:prune-stale-tags.
+     */
+    protected function currentTags($chunkSize = 1000)
+    {
+        $connection = $this->connection();
+
+        if (!$connection instanceof Resp3Connection) {
+            return parent::currentTags($chunkSize);
+        }
+
+        $prefix = $this->getPrefix();
+
+        return (new LazyCollection(function () use ($connection, $chunkSize, $prefix) {
+            $cursor = '0';
+
+            do {
+                $reply = $connection->command('SCAN', [
+                    $cursor, 'MATCH', $prefix.'tag:*:entries', 'COUNT', (string) $chunkSize,
+                ]);
+
+                if (!is_array($reply) || count($reply) < 2) {
+                    break;
+                }
+
+                [$cursor, $keys] = array_values($reply);
+                $cursor = (string) $cursor;
+
+                if (!is_array($keys)) {
+                    break;
+                }
+
+                foreach (array_unique($keys) as $key) {
+                    yield (string) $key;
+                }
+            } while ($cursor !== '0');
+        }))->map(fn (string $tagKey) => Str::match('/^'.preg_quote($prefix, '/').'tag:(.*):entries$/', $tagKey));
     }
 
     public function lock($name, $seconds = 0, $owner = null)
