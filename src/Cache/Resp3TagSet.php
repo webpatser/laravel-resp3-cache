@@ -12,7 +12,9 @@ use Illuminate\Support\LazyCollection;
  * Same storage layout as Laravel's RedisTagSet (one sorted set per tag at
  * `<prefix>tag:<name>:entries`, members are tagged item keys, scores are the
  * expiry timestamp or -1 for forever), so tag sets written by a phpredis or
- * predis RedisStore stay readable. Only the commands differ: ZSCAN gets real
+ * predis RedisStore stay readable, provided that connection has an empty
+ * `options.prefix` (this driver never applies the connection prefix). Only
+ * the commands differ: ZSCAN gets real
  * MATCH / COUNT keywords and stale entries are removed with one
  * ZREMRANGEBYSCORE per tag instead of a client pipeline closure.
  *
@@ -59,6 +61,27 @@ class Resp3TagSet extends RedisTagSet
                 } while ($cursor !== '0');
             }
         });
+    }
+
+    /**
+     * Remove the given unprefixed item keys from every tag set: one ZREM
+     * per tag key, so on a cluster each command stays on its tag's slot.
+     *
+     * @internal Used by Resp3TaggedCache::flush().
+     * @param  list<string>  $keys
+     */
+    public function removeEntries(array $keys): void
+    {
+        if ($keys === []) {
+            return;
+        }
+
+        $connection = $this->store->connection();
+        $prefix = $this->store->getPrefix();
+
+        foreach ($this->tagIds() as $tagKey) {
+            $connection->command('ZREM', [$prefix.$tagKey, ...$keys]);
+        }
     }
 
     /** Drop references whose expiry timestamp lies in the past. */

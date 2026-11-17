@@ -353,7 +353,8 @@ class Resp3Store extends RedisStore
     /**
      * Tagged cache built on the resp3 connection API. Keeps Laravel's tag
      * key format, so tag sets written by a phpredis or predis store remain
-     * readable.
+     * readable as long as that connection has an empty `options.prefix`
+     * (this driver never applies the connection prefix).
      */
     public function tags($names)
     {

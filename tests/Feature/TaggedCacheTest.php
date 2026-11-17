@@ -2,6 +2,7 @@
 
 namespace Resp3\Laravel\Tests\Feature;
 
+use Illuminate\Redis\Events\CommandExecuted;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Redis;
 use Orchestra\Testbench\TestCase;
@@ -100,6 +101,66 @@ final class TaggedCacheTest extends TestCase
         $this->assertSame('kept', Cache::tags(['b'])->get('other'));
         $this->assertSame('stay', Cache::get('untagged'));
         $this->assertSame(0, Redis::connection()->command('EXISTS', ['r3tag:tag:a:entries']));
+    }
+
+    public function test_flush_keeps_the_reference_of_an_entry_tagged_during_the_flush(): void
+    {
+        Cache::tags(['a'])->put('one', 1, 60);
+        Cache::tags(['a'])->forever('two', 2);
+
+        // The first DEL runs after the entries to flush were read; a tagged
+        // write landing right then must survive the flush with its tag
+        // reference intact, so a later flush still finds it.
+        $redis = Redis::connection();
+        $redis->setEventDispatcher($this->app['events']);
+        $written = false;
+        $redis->listen(function (CommandExecuted $event) use (&$written): void {
+            if ($written || strtoupper($event->command) !== 'DEL') {
+                return;
+            }
+            $written = true;
+            Cache::tags(['a'])->forever('late', 'v');
+        });
+
+        $this->assertTrue(Cache::tags(['a'])->flush());
+
+        $this->assertTrue($written);
+        $this->assertNull(Cache::tags(['a'])->get('one'));
+        $this->assertNull(Cache::tags(['a'])->get('two'));
+        $this->assertSame('v', Cache::tags(['a'])->get('late'));
+        $this->assertNotNull($redis->command('ZSCORE', ['r3tag:tag:a:entries', Cache::tags(['a'])->taggedItemKey('late')]));
+        $this->assertNull($redis->command('ZSCORE', ['r3tag:tag:a:entries', Cache::tags(['a'])->taggedItemKey('one')]));
+        $this->assertNull($redis->command('ZSCORE', ['r3tag:tag:a:entries', Cache::tags(['a'])->taggedItemKey('two')]));
+    }
+
+    public function test_flush_keeps_the_reference_of_an_entry_rewritten_between_its_commands(): void
+    {
+        Cache::tags(['a'])->put('one', 1, 60);
+
+        // Re-put a key of the chunk being flushed right after the first of
+        // the two flush commands; its tag reference must survive, so a
+        // second flush still finds and removes it.
+        $redis = Redis::connection();
+        $redis->setEventDispatcher($this->app['events']);
+        $written = false;
+        $redis->listen(function (CommandExecuted $event) use (&$written): void {
+            if ($written || !in_array(strtoupper($event->command), ['DEL', 'ZREM'], true)) {
+                return;
+            }
+            $written = true;
+            Cache::tags(['a'])->put('one', 'again', 60);
+        });
+
+        $this->assertTrue(Cache::tags(['a'])->flush());
+
+        $this->assertTrue($written);
+        $itemKey = Cache::tags(['a'])->taggedItemKey('one');
+        $this->assertNotNull($redis->command('ZSCORE', ['r3tag:tag:a:entries', $itemKey]));
+
+        $this->assertTrue(Cache::tags(['a'])->flush());
+
+        $this->assertNull(Cache::tags(['a'])->get('one'));
+        $this->assertNull($redis->command('ZSCORE', ['r3tag:tag:a:entries', $itemKey]));
     }
 
     public function test_flush_handles_more_entries_than_one_scan_page(): void
