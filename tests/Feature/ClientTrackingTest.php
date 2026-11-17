@@ -494,6 +494,30 @@ final class ClientTrackingTest extends TestCase
         $this->assertContains('GET', $this->seen('apcu'));
     }
 
+    public function test_apcu_store_with_an_app_key_signs_values_and_serves_them_locally(): void
+    {
+        $this->requireApcu();
+        apcu_delete(new \APCUIterator('/^resp3ct/', APC_ITER_KEY));
+        $this->app['config']->set('app.key', 'base64:'.base64_encode(str_repeat('k', 32)));
+        $this->listen('apcu');
+        Cache::store('apcu')->put('ap', 'one', 60);
+        Cache::store('apcu')->get('ap');
+        $this->forgetSeen();
+
+        $this->assertSame('one', Cache::store('apcu')->get('ap'));
+        $this->assertSame([], $this->seen('apcu'));
+
+        $payload = $this->cache('apcu')->localStore()->get('r3test:ap');
+        $this->assertIsString($payload);
+        $raw = [];
+        foreach (new \APCUIterator('/^resp3ct:.*:r3test:ap$/', APC_ITER_VALUE) as $entry) {
+            $raw[] = $entry['value'];
+        }
+        $this->assertCount(1, $raw);
+        $this->assertSame(32 + strlen($payload), strlen($raw[0]), 'value carries a 32-byte tag');
+        $this->assertStringEndsWith($payload, $raw[0]);
+    }
+
     private function requireApcu(): void
     {
         if (!extension_loaded('apcu') || !ini_get('apc.enable_cli')) {

@@ -21,7 +21,8 @@ use InvalidArgumentException;
  *
  * `mode` and `local_store` are validated only when `enabled` is true. The
  * apcu store needs `local_ttl` of at least one second; `auto` picks apcu
- * only then (and with a persistent connection and apcu enabled).
+ * only then, with a persistent connection, apcu enabled and an app key set
+ * ($scopeSecret not empty), else the array store.
  *
  * $scopeSecret keys the APCu entry names (HMAC); the service provider fills
  * it from `app.key`, never from the store's config array.

@@ -584,17 +584,11 @@ final class ClientSideCache
      * persistent socket and local_ttl of at least one second) is scoped by
      * an HMAC over the connection identity and the config fingerprint, keyed
      * with the app secret, so entry names are neither guessable nor shared
-     * between siblings.
+     * between siblings. Each APCu value is also signed with that secret.
      */
     private static function localStoreFor(Resp3Connection $connection, TrackableClient $client, TrackingConfig $config, string $fingerprint): LocalStore
     {
-        $useApcu = match ($config->localStore) {
-            TrackingConfig::STORE_APCU => true,
-            TrackingConfig::STORE_ARRAY => false,
-            default => $config->localTtl >= 1 && $client->isPersistent() && ApcuLocalStore::available(),
-        };
-
-        if (!$useApcu) {
+        if (!self::usesApcu($config, $client->isPersistent(), ApcuLocalStore::available())) {
             return new ArrayLocalStore($config->maxEntries, $config->localTtl, $config->maxBytes);
         }
 
@@ -608,6 +602,24 @@ final class ClientSideCache
             $fingerprint,
         ]), $config->scopeSecret), 0, 32);
 
-        return new ApcuLocalStore($scope, $config->localTtl);
+        return new ApcuLocalStore($scope, $config->localTtl, $config->scopeSecret);
+    }
+
+    /**
+     * Whether a store gets the APCu local store. `auto` picks it only with a
+     * persistent socket, local_ttl of at least one second and a scope secret
+     * (the app key): without the secret entries can be neither scoped nor
+     * signed. An explicit `apcu` keeps APCu even without a secret, unsigned,
+     * as stock ApcStore does.
+     *
+     * @internal
+     */
+    public static function usesApcu(TrackingConfig $config, bool $persistent, bool $apcuAvailable): bool
+    {
+        return match ($config->localStore) {
+            TrackingConfig::STORE_APCU => true,
+            TrackingConfig::STORE_ARRAY => false,
+            default => $config->localTtl >= 1 && $persistent && $apcuAvailable && $config->scopeSecret !== '',
+        };
     }
 }
