@@ -16,7 +16,13 @@ minor and are called out in the entry.
   cache and tag set (same tag key format as Laravel's Redis tags), so
   `flush()`, `flushStale()` and `cache:prune-stale-tags` no longer throw
   `UnhandledMatchError`, and a tag flush also drops the client-side cached
-  copies. On a cluster, stale-tag pruning only sees tags on one node.
+  copies. Like Laravel's single-node flush, a tag flush removes only the
+  entries it read from the tag sets instead of deleting the sets. Each
+  chunk is removed from the tag sets before its values are deleted, so an
+  entry re-tagged while the flush runs keeps its reference and a later
+  flush still finds it; at worst a stale reference is left for pruning.
+  On a cluster,
+  stale-tag pruning only sees tags on one node.
 - `Resp3Lock::refresh()` declared a typed `?int $seconds` parameter, which
   is incompatible with the untyped `RedisLock::refresh($seconds = null)` on
   Laravel 12 and 13 and caused a fatal error when the class was loaded. The

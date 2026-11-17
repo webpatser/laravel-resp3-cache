@@ -86,6 +86,12 @@ What the driver does differently from the stock `redis` driver:
   Lua script. `Resp3Lock::refresh(?int $seconds = null): bool` extends a
   held lock (`SET ... IFEQ`, else Lua) and returns false when the lock
   expired or belongs to another owner.
+- Cache tags use their own tagged cache and tag set (`Resp3TaggedCache`,
+  `Resp3TagSet`) on every topology, with the same key format and
+  semantics as Laravel's Redis tags (`<prefix>tag:<name>:entries` sorted
+  sets). A flush removes the entries it read from the tag sets, then
+  deletes their values, also on a cluster; an entry re-tagged while the
+  flush runs keeps its reference.
 
 Redis error replies reaching a Laravel connection are thrown as
 `Resp3\Laravel\Client\ServerException`. It extends `RuntimeException` and
@@ -251,9 +257,10 @@ connection for pub/sub anyway.
 > [!NOTE]
 > `'noloop' => true` makes the server skip invalidations caused by this
 > connection's own writes. Writes made outside the store on the same
-> connection (tag flushes, which delete with `DEL`, and `Redis` facade
-> writes) then never invalidate the local entries. Do not combine
-> `noloop` with cache tags or raw writes on the cache connection.
+> connection (`Redis` facade writes) then never invalidate the local
+> entries. Tag flushes are safe: they delete through the store, which
+> drops the local copies itself. Do not combine `noloop` with raw writes
+> on the cache connection.
 
 Scope: single node and sentinel connections. Cluster connections ignore
 the `client_tracking` block; cluster support is a follow-up.
@@ -353,7 +360,8 @@ not reach `cluster_state:ok` with all 16384 slots.
 ## Pub/Sub
 
 Standard Laravel `Redis::subscribe()` and `Redis::psubscribe()` work on
-single-node connections:
+single-node connections, and on sentinel connections, which subscribe on
+the current master:
 
 ```php
 use Illuminate\Support\Facades\Redis;
@@ -452,6 +460,10 @@ query. The seed list is rotated on every failed attempt so a dead
 sentinel does not block subsequent tries. No background pub/sub on
 `+switch-master`; the next command is what notices.
 
+`Redis::subscribe()` and `Redis::psubscribe()` work on sentinel
+connections: the subscribe loop asks the sentinels for the current master
+and subscribes there (see [Pub/Sub](#pubsub)).
+
 ### Replica reads
 
 Set `'sentinel_read_replicas' => true` to route read commands to
@@ -508,7 +520,10 @@ make sentinel-down    # tears down manually
 - A feature disabled at runtime is detected again after a sentinel
   failover.
 - Client-side caching with `noloop` misses this connection's own writes
-  made outside the store; avoid it with cache tags.
+  made outside the store (raw `Redis` facade writes); tag flushes drop
+  the local copies themselves.
+- On a cluster, `cache:prune-stale-tags` finds tags with `SCAN`, which
+  reaches one node only, so tags stored on other nodes are not pruned.
 
 ## Compatibility
 
