@@ -7,6 +7,31 @@ minor and are called out in the entry.
 
 ## [Unreleased]
 
+### Added
+
+- Sentinel: `sentinel_scheme`, `sentinel_ssl` and `sentinel_username`
+  connection options, so sentinel queries can use TLS and an ACL username.
+  They apply to every seed and to rediscovery after a failover. The default
+  is unchanged: plaintext with an optional password, as with phpredis. With
+  plaintext sentinels the master address they return is trusted as is.
+
+### Security
+
+- Client-side tracking, `apcu` local store: values in the APCu local store
+  are signed with an HMAC keyed by the app key and bound to the entry name;
+  an entry that fails the check is deleted and read as a miss. Other code
+  under the same PHP-FPM master cannot forge a value or move it to another
+  entry; it can still read entries, delete them, and replay an earlier value
+  of the same entry.
+
+### Changed
+
+- The `auto` local store picks APCu only when an app key is set, otherwise
+  the array store. An explicit `apcu` setting without an app key keeps
+  working unsigned.
+- Entries written to APCu before this release fail the check once and are
+  read from the server again.
+
 ### Fixed
 
 - Sentinel connections: pub/sub subscriptions now go to the current master.

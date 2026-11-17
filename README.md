@@ -205,12 +205,22 @@ Local stores:
 - `apcu`: shared by the workers of one PHP-FPM pool. Needs the apcu
   extension (and `apc.enable_cli=1` on the CLI) and `local_ttl` of at
   least 1; with `enabled` true the config throws otherwise. Entry names
-  are scoped with an HMAC keyed by `app.key`, so pools with different app
-  keys cannot read each other's entries. The secret is never a config key.
-  `APP_KEY` must be set when you use the `apcu` store: with an empty app
-  key the scope is predictable again.
-- `auto`: APCu when it is loaded, the connection is persistent and
-  `local_ttl` is at least 1, else `array`.
+  are scoped with an HMAC keyed by `app.key`. The secret is never a config
+  key. `APP_KEY` must be set when you use the `apcu` store: with an empty
+  app key the scope is predictable again. The scope is not isolation:
+  APCu is shared by everything under one PHP-FPM master, and any code
+  there can list the entry names and read the values (stock `ApcStore`
+  has the same limit). Use `apcu` only when one FPM master serves one
+  app. With `app.key` set each value carries an HMAC over its entry name
+  and value keyed by `app.key`; an entry that fails the check is dropped
+  and read from the server. Other code in the segment cannot forge values
+  or move them to another entry, but it can read and delete entries and
+  replay an earlier value of the same entry (the tag has no freshness).
+  The namespace marker is unsigned, so such code can also force the
+  entries to be dropped (availability only). An explicit `apcu` store with an empty app key still uses APCu,
+  but unsigned, like stock `ApcStore`.
+- `auto`: APCu when it is loaded, the connection is persistent,
+  `local_ttl` is at least 1 and `app.key` is set, else `array`.
 
 `mode` and `local_store` are validated only when `enabled` is true.
 
@@ -459,6 +469,16 @@ a demoted master triggers a fresh `SENTINEL get-master-addr-by-name`
 query. The seed list is rotated on every failed attempt so a dead
 sentinel does not block subsequent tries. No background pub/sub on
 `+switch-master`; the next command is what notices.
+
+Sentinel queries are configured separately from the data plane and,
+like phpredis `RedisSentinel`, default to plaintext without a username.
+Set `'sentinel_scheme' => 'tls'` (or `'sentinel_ssl' => [...]` with
+stream context options) and `'sentinel_username'` for TLS-only or ACL
+sentinels. The data plane connects to whatever address the sentinel
+returns, so a TLS data plane behind plaintext sentinels trusts an
+unauthenticated answer; enable sentinel TLS, or keep `verify_peer` on
+and pin `peer_name` in `ssl` so a forged master address fails the
+handshake.
 
 `Redis::subscribe()` and `Redis::psubscribe()` work on sentinel
 connections: the subscribe loop asks the sentinels for the current master
