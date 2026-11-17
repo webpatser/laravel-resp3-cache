@@ -20,6 +20,9 @@ use RuntimeException;
  *       - service:           required, the master name registered with
  *                            the sentinel cluster (e.g. 'mymaster').
  *       - sentinel_password: optional sentinel-side password.
+ *       - sentinel_username: optional sentinel-side ACL user.
+ *       - sentinel_scheme, sentinel_ssl: TLS for the sentinel queries,
+ *                            same semantics as scheme/ssl; off by default.
  *       - password:          optional data-plane password.
  *       - database, timeout, persistent, persistent_id, scheme, ssl: forwarded to the
  *                            data-plane Resp3Client just like the
@@ -55,11 +58,17 @@ final class Resp3SentinelConnector implements Connector
             ];
         }
 
+        // Sentinel link security is configured separately from the data
+        // plane, with the same scheme/ssl semantics. Off by default, which
+        // keeps existing plaintext sentinel configs working.
         $discovery = new SentinelDiscovery(
             seeds: $seeds,
             service: $service,
             sentinelPassword: $options['sentinel_password'] ?? null,
             timeout: (float) ($options['sentinel_timeout'] ?? 1.0),
+            sentinelUsername: $options['sentinel_username'] ?? null,
+            tls: ($options['sentinel_scheme'] ?? '') === 'tls' || (bool) ($options['sentinel_ssl'] ?? false),
+            tlsOptions: is_array($options['sentinel_ssl'] ?? null) ? $options['sentinel_ssl'] : [],
         );
 
         $tls        = ($options['scheme'] ?? '') === 'tls' || (bool) ($options['ssl'] ?? false);

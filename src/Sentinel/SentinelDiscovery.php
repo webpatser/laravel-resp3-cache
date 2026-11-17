@@ -25,7 +25,13 @@ final class SentinelDiscovery
     private array $seeds;
 
     /**
+     * Sentinel queries default to plaintext without a username, like
+     * phpredis RedisSentinel. Set $tls (and optionally $tlsOptions) to reach
+     * TLS-only sentinels, and $sentinelUsername for ACL users; the master
+     * address a sentinel returns is only as trustworthy as that link.
+     *
      * @param  list<array{host:string,port:int}>  $seeds
+     * @param  array<string, mixed>  $tlsOptions  ssl stream context options for the sentinel link
      */
     public function __construct(
         array $seeds,
@@ -33,6 +39,9 @@ final class SentinelDiscovery
         private readonly ?string $sentinelPassword = null,
         private readonly float $timeout = 1.0,
         private readonly ?\Closure $clientFactory = null,
+        private readonly ?string $sentinelUsername = null,
+        private readonly bool $tls = false,
+        private readonly array $tlsOptions = [],
     ) {
         if ($seeds === []) {
             throw new \InvalidArgumentException('At least one seed sentinel is required');
@@ -186,8 +195,11 @@ final class SentinelDiscovery
         return new Resp3Client(
             host: $seed['host'],
             port: $seed['port'],
+            username: $this->sentinelUsername,
             password: $this->sentinelPassword,
+            tls: $this->tls,
             timeout: $this->timeout,
+            tlsOptions: $this->tlsOptions,
         );
     }
 
