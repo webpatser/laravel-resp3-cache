@@ -5,7 +5,6 @@ namespace Resp3\Laravel\Sentinel;
 use Resp3\Laravel\Client\ConnectionException;
 use Resp3\Laravel\Client\Resp3Client;
 use Resp3\Laravel\Client\Resp3ClientInterface;
-use Resp3\RedisException;
 
 /**
  * Pool of lazy Resp3Client connections to Sentinel-discovered replicas.
@@ -17,8 +16,9 @@ use Resp3\RedisException;
  * NoReplicasAvailableException is thrown so the connection layer can fall
  * back to the master client.
  *
- * Each new replica connection gets a one-shot READONLY so the server accepts
- * read commands; the pool tracks which addresses already have READONLY sent.
+ * No READONLY is sent: that is a cluster-only command, a Sentinel replica
+ * rejects it and serves reads without it. One read is one round trip, and
+ * the client's idle-socket check stays on for these connections.
  */
 final class Resp3SentinelReplicaPool
 {
@@ -27,9 +27,6 @@ final class Resp3SentinelReplicaPool
 
     /** @var list<array{host:string,port:int}> Last discovered replica list. */
     private array $known = [];
-
-    /** @var array<string, true> READONLY already sent on these addresses. */
-    private array $readonlySent = [];
 
     private bool $discoveredOnce = false;
 
@@ -67,7 +64,6 @@ final class Resp3SentinelReplicaPool
             $client->close();
         }
         $this->clients = [];
-        $this->readonlySent = [];
     }
 
     /** Snapshot of the currently known replica addresses (for tests/diagnostics). */
@@ -105,7 +101,6 @@ final class Resp3SentinelReplicaPool
             $this->clients[$addr]->close();
             unset($this->clients[$addr]);
         }
-        unset($this->readonlySent[$addr]);
         foreach ($this->known as $i => $node) {
             if ("{$node['host']}:{$node['port']}" === $addr) {
                 array_splice($this->known, $i, 1);
@@ -123,16 +118,7 @@ final class Resp3SentinelReplicaPool
             $node = ['host' => $host, 'port' => (int) $port];
             $this->clients[$addr] = $this->openClient($node);
         }
-        $client = $this->clients[$addr];
-        if (!isset($this->readonlySent[$addr])) {
-            $reply = $client->command('READONLY');
-            if (!($reply instanceof RedisException)) {
-                $this->readonlySent[$addr] = true;
-            }
-            // If READONLY itself errors (very unusual), let the next data
-            // command surface the actual problem; do not poison the pool here.
-        }
-        return $client;
+        return $this->clients[$addr];
     }
 
     /** @param array{host:string,port:int} $node */

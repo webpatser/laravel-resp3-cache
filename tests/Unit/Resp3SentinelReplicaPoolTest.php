@@ -8,6 +8,9 @@ use Resp3\Laravel\Client\Resp3ClientInterface;
 use Resp3\Laravel\Sentinel\NoReplicasAvailableException;
 use Resp3\Laravel\Sentinel\Resp3SentinelReplicaPool;
 use Resp3\Laravel\Sentinel\SentinelDiscovery;
+use Resp3\Laravel\Tests\Support\ClientStubDefaults;
+use Resp3\Laravel\Tests\Support\FakeRespServer;
+use Resp3\RedisException;
 
 /**
  * Resp3SentinelReplicaPool routing + retry behaviour. Discovery and data
@@ -17,21 +20,21 @@ final class Resp3SentinelReplicaPoolTest extends TestCase
 {
     public function test_routes_command_to_a_replica(): void
     {
-        $client = new RecordingClient(replies: ['OK', 'value']);
+        $client = new RecordingClient(replies: ['value']);
         $pool = $this->makePool(
             replicas: [['10.0.0.10', '6501', 'slave']],
             dataClients: ['10.0.0.10:6501' => $client],
         );
 
         $this->assertSame('value', $pool->command('GET', 'k'));
-        // First command on a fresh replica is READONLY, then the actual GET.
-        $this->assertSame([['READONLY'], ['GET', 'k']], $client->commandsSent);
+        // A Sentinel replica needs no READONLY: the GET is the only command.
+        $this->assertSame([['GET', 'k']], $client->commandsSent);
     }
 
     public function test_retries_on_other_replica_when_one_fails(): void
     {
         $bad  = new RecordingClient(throwOnFirstCommand: true);
-        $good = new RecordingClient(replies: ['OK', 'recovered']);
+        $good = new RecordingClient(replies: ['recovered']);
 
         // discoverReplicas returns both; randomness may pick either first, so
         // both are wired in. The bad client always blows up; the good one
@@ -55,7 +58,7 @@ final class Resp3SentinelReplicaPoolTest extends TestCase
     public function test_refreshes_replica_list_when_pool_exhausts(): void
     {
         $bad   = new RecordingClient(throwOnFirstCommand: true);
-        $fresh = new RecordingClient(replies: ['OK', 'after-refresh']);
+        $fresh = new RecordingClient(replies: ['after-refresh']);
 
         $sentinelReplies = [
             // First discovery: only the bad replica.
@@ -99,9 +102,9 @@ final class Resp3SentinelReplicaPoolTest extends TestCase
         $pool->command('GET', 'k');
     }
 
-    public function test_readonly_sent_only_once_per_replica(): void
+    public function test_readonly_is_never_sent_to_a_replica(): void
     {
-        $client = new RecordingClient(replies: ['OK', 'a', 'b', 'c']);
+        $client = new RecordingClient(replies: ['a', 'b', 'c']);
         $pool = $this->makePool(
             replicas: [['10.0.0.10', '6501', 'slave']],
             dataClients: ['10.0.0.10:6501' => $client],
@@ -115,13 +118,91 @@ final class Resp3SentinelReplicaPoolTest extends TestCase
         foreach ($client->commandsSent as $sent) {
             if ($sent[0] === 'READONLY') $readonlyCount++;
         }
-        $this->assertSame(1, $readonlyCount, 'READONLY must be sent exactly once per replica connection');
+        $this->assertSame(0, $readonlyCount, 'READONLY is cluster-only; a Sentinel replica serves reads without it');
+    }
+
+    public function test_read_on_a_standalone_replica_is_one_round_trip(): void
+    {
+        // A Sentinel replica is not a cluster node: it answers READONLY with
+        // an error and serves reads without it, like phpredis reading from a
+        // Sentinel-discovered replica.
+        $replica = new class implements Resp3ClientInterface {
+            use ClientStubDefaults;
+
+            /** @var list<array> */
+            public array $commandsSent = [];
+
+            public function command(string $name, mixed ...$args): mixed
+            {
+                $this->commandsSent[] = [strtoupper($name), ...$args];
+                if (strtoupper($name) === 'READONLY') {
+                    return new RedisException('ERR This instance has cluster support disabled');
+                }
+                return 'v:' . ($args[0] ?? '');
+            }
+
+            public function send(string $name, mixed ...$args): void { $this->command($name, ...$args); }
+            public function readNext(): mixed { return null; }
+            public function pipeline(array $commands): array { return []; }
+            public function close(): void {}
+            public function isConnected(): bool { return true; }
+        };
+        $pool = $this->makePool(
+            replicas: [['10.0.0.10', '6501', 'slave']],
+            dataClients: ['10.0.0.10:6501' => $replica],
+        );
+
+        $this->assertSame('v:k1', $pool->command('GET', 'k1'));
+        $this->assertSame('v:k2', $pool->command('GET', 'k2'));
+        $this->assertSame('v:k3', $pool->command('GET', 'k3'));
+
+        $this->assertSame([['GET', 'k1'], ['GET', 'k2'], ['GET', 'k3']], $replica->commandsSent);
+    }
+
+    public function test_replica_that_closed_an_idle_socket_serves_the_next_read_on_a_new_connection(): void
+    {
+        if (!extension_loaded('resp3')) {
+            $this->markTestSkipped('ext-resp3 is not loaded');
+        }
+        $server = new FakeRespServer([
+            [FakeRespServer::HELLO, "\$1\r\na\r\n", '~'],
+            [FakeRespServer::HELLO, "\$1\r\nb\r\n"],
+        ]);
+        $pool = new Resp3SentinelReplicaPool(
+            discovery: new SentinelDiscovery(
+                seeds: [['host' => 's1', 'port' => 26379]],
+                service: 'mymaster',
+                clientFactory: fn () => new FakeSentinel(reply: [[
+                    'name', '127.0.0.1:' . $server->port,
+                    'ip', '127.0.0.1',
+                    'port', (string) $server->port,
+                    'flags', 'slave',
+                ]]),
+            ),
+            clientOptions: ['timeout' => 1.0],
+        );
+
+        try {
+            $this->assertSame('a', $pool->command('GET', 'k1'));
+            $server->waitFor('closed');
+
+            // The idle check sees the close and reconnects before writing,
+            // so the read is sent once, on the new connection.
+            $this->assertSame('b', $pool->command('GET', 'k2'));
+            $received = $server->received();
+            $this->assertSame(0, substr_count($received, 'READONLY'));
+            $this->assertSame(1, substr_count($received, 'k1'));
+            $this->assertSame(1, substr_count($received, 'k2'));
+        } finally {
+            $pool->close();
+            $server->stop();
+        }
     }
 
     public function test_close_drops_all_clients(): void
     {
-        $a = new RecordingClient(replies: ['OK', 'x']);
-        $b = new RecordingClient(replies: ['OK', 'y']);
+        $a = new RecordingClient(replies: ['x']);
+        $b = new RecordingClient(replies: ['y']);
         $pool = $this->makePool(
             replicas: [
                 ['10.0.0.10', '6501', 'slave'],
@@ -150,8 +231,8 @@ final class Resp3SentinelReplicaPoolTest extends TestCase
                 ['10.0.0.11', '6502', 'slave'],
             ],
             dataClients: [
-                '10.0.0.10:6501' => new RecordingClient(replies: ['OK', 'x']),
-                '10.0.0.11:6502' => new RecordingClient(replies: ['OK', 'x']),
+                '10.0.0.10:6501' => new RecordingClient(replies: ['x']),
+                '10.0.0.11:6502' => new RecordingClient(replies: ['x']),
             ],
         );
 

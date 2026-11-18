@@ -19,7 +19,7 @@ final class Resp3SentinelConnectionRoutingTest extends TestCase
     public function test_read_routes_to_replica_pool_when_pool_present(): void
     {
         $masterClient = new RecordingClient(replies: ['unused']);
-        $replicaClient = new RecordingClient(replies: ['OK', 'replica-value']);
+        $replicaClient = new RecordingClient(replies: ['replica-value']);
 
         $connection = $this->makeConnection(
             masterClient: $masterClient,
@@ -35,8 +35,8 @@ final class Resp3SentinelConnectionRoutingTest extends TestCase
             $masterClient->commandsSent,
             fn ($c) => ($c[0] ?? '') === 'GET',
         ));
-        // Replica saw READONLY then GET.
-        $this->assertSame([['READONLY'], ['GET', 'k']], $replicaClient->commandsSent);
+        // Replica saw only the GET: a Sentinel replica needs no READONLY.
+        $this->assertSame([['GET', 'k']], $replicaClient->commandsSent);
     }
 
     public function test_write_routes_to_master_even_with_pool(): void
