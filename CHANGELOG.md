@@ -39,6 +39,17 @@ minor and are called out in the entry.
   read from the server again.
 - `DEBUG` is no longer treated as a read-only command (it was replayed and
   could go to a replica).
+- Cluster: `many()` sends one pipeline per node instead of one `MGET` round
+  trip per slot. Redirects (`MOVED`, `ASK`), retryable errors and node
+  failures resend only the affected slots.
+- Cluster: command listeners (`Redis::listen`, Telescope, Pulse) see one
+  `mget` event with all keys for a `many()` call, as with phpredis
+  RedisCluster, where there was one event per slot.
+- Cluster: when a node answers a `many()` with an error, every node is still
+  asked before the error is thrown.
+- Sentinel: replica reads no longer send `READONLY` first (a cluster-only
+  command that a Sentinel replica rejects), so a read is one round trip, and
+  the idle-connection check now also applies to replica connections.
 - A caller's `CLIENT SETNAME`, like `SELECT`, marks the connection as
   changed by the caller: no silent reconnect and no persistent-socket reuse.
 

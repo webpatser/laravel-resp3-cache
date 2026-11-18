@@ -77,7 +77,8 @@ What the driver does differently from the stock `redis` driver:
   `SETEX` per key on a cluster otherwise, and `MULTI`/`SETEX`/`EXEC` on a
   single node without `MSETEX`.
 - `many()` and `putMany()` work on a cluster without hash tags: keys are
-  grouped per slot.
+  grouped per slot. `many()` sends one `MGET` per slot and pipelines them
+  per node, so it costs one round trip per node.
 - `putIfEquals(string $key, mixed $expected, mixed $value, ?int $seconds = null): bool`
   is a compare-and-set built on `SET ... IFEQ`. It throws
   `BadMethodCallException` when the server lacks `SET IFEQ`, so a caller
@@ -334,8 +335,8 @@ pool with up to 5 retries (exponential backoff capped at 200ms).
 
 `'cluster_read_replicas' => true` routes read commands (`GET`, `MGET`,
 `HGET`, `HGETALL`, etc) to a random replica for the slot. Writes
-always go to the master. Replica connections get `READONLY` so they accept
-reads, again after every reconnect.
+always go to the master. Cluster replica connections get `READONLY` so they
+accept reads, again after every reconnect.
 
 If the socket fails after a write command went out (read timeout, dropped
 connection), the command is not sent again: the caller gets a
@@ -516,6 +517,8 @@ Writes always go to the master. The replica list is discovered via
 `SENTINEL replicas <service>`; replicas flagged `s_down` or `o_down`
 are filtered out. The pool refreshes on exhaustion, and any read that
 cannot find a healthy replica falls back silently to the master.
+Sentinel replicas need no `READONLY` and none is sent, so a replica read is
+one round trip.
 
 ```php
 'options' => [
@@ -563,7 +566,7 @@ make sentinel-down    # tears down manually
 - Cross-slot multi-key commands (`MGET`, `MSET`, transactions) and
   multi-channel `ssubscribe()` calls are rejected; use hash tags to
   colocate keys or channels. The cache driver's `many()` and
-  `putMany()` split per slot for you.
+  `putMany()` split per slot for you; `many()` pipelines the slots per node.
 - Client-side caching works on single node and sentinel connections only;
   cluster connections ignore it.
 - `features` overrides are not supported on cluster connections.
