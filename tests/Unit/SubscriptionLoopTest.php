@@ -86,6 +86,143 @@ final class SubscriptionLoopTest extends TestCase
         $this->assertTrue($client->closed);
     }
 
+    public function test_previous_signal_handlers_are_restored_after_run(): void
+    {
+        $this->requirePcntl();
+
+        $term = static function (): void {};
+        $int = static function (): void {};
+        pcntl_signal(SIGTERM, $term);
+        pcntl_signal(SIGINT, $int);
+        pcntl_async_signals(false);
+
+        $seen = null;
+        $client = new StubClient(replies: [['message', 'ch1', 'hi']]);
+        $loop = new SubscriptionLoop($client, ['ch1'], function () use (&$seen) {
+            // While the loop runs, its own handlers are in place.
+            $seen = pcntl_signal_get_handler(SIGTERM);
+            return false;
+        }, 'subscribe');
+
+        $loop->run();
+
+        $this->assertNotSame($term, $seen);
+        $this->assertSame($term, pcntl_signal_get_handler(SIGTERM));
+        $this->assertSame($int, pcntl_signal_get_handler(SIGINT));
+        $this->assertFalse(pcntl_async_signals());
+    }
+
+    public function test_previous_signal_handlers_are_restored_when_run_throws(): void
+    {
+        $this->requirePcntl();
+
+        pcntl_signal(SIGTERM, SIG_DFL);
+        pcntl_signal(SIGINT, SIG_IGN);
+        pcntl_async_signals(false);
+
+        $client = new StubClient(replies: [new \Resp3\RedisException('NOPERM no permissions')]);
+        $loop = new SubscriptionLoop($client, ['ch1'], fn () => false, 'subscribe');
+
+        try {
+            $loop->run();
+            $this->fail('expected ServerException');
+        } catch (\Resp3\Laravel\Client\ServerException) {
+        }
+
+        $this->assertSame(SIG_DFL, pcntl_signal_get_handler(SIGTERM));
+        $this->assertSame(SIG_IGN, pcntl_signal_get_handler(SIGINT));
+        $this->assertFalse(pcntl_async_signals());
+        $this->assertTrue($client->closed);
+    }
+
+    public function test_sigterm_during_loop_reaches_previous_handler_once_after_cleanup(): void
+    {
+        $this->requirePosixKill();
+
+        $calls = [];
+        $client = new StubClient(replies: [
+            ['message', 'ch1', 'first'],
+            ['message', 'ch1', 'second'],
+        ]);
+        $previous = function (int $signo) use (&$calls, $client): void {
+            $calls[] = [$signo, $client->closed, $client->commandsSent];
+        };
+        pcntl_signal(SIGTERM, $previous);
+        pcntl_async_signals(false);
+
+        $messages = [];
+        $loop = new SubscriptionLoop($client, ['ch1'], function ($msg) use (&$messages) {
+            $messages[] = $msg;
+            posix_kill(getmypid(), SIGTERM);
+            return null;
+        }, 'subscribe');
+
+        $loop->run();
+
+        $this->assertSame(['first'], $messages, 'the loop stops after the signal');
+        $this->assertSame([[SIGTERM, true, ['SUBSCRIBE', 'UNSUBSCRIBE']]], $calls,
+            'previous handler runs exactly once, after unsubscribe and close');
+        $this->assertSame($previous, pcntl_signal_get_handler(SIGTERM));
+        $this->assertFalse(pcntl_async_signals());
+    }
+
+    public function test_signal_before_first_read_stops_loop_and_reaches_previous_handler_once(): void
+    {
+        $this->requirePosixKill();
+
+        $calls = [];
+        $previous = function (int $signo) use (&$calls): void {
+            $calls[] = $signo;
+        };
+        pcntl_signal(SIGTERM, $previous);
+        pcntl_async_signals(false);
+
+        $client = new StubClient(replies: [['message', 'ch1', 'never']]);
+        // Arrives after the handlers are installed, before the first readNext().
+        $client->onSend = static function (string $name): void {
+            if ($name === 'SUBSCRIBE') posix_kill(getmypid(), SIGTERM);
+        };
+
+        $messages = 0;
+        $loop = new SubscriptionLoop($client, ['ch1'], function () use (&$messages) {
+            $messages++;
+            return false;
+        }, 'subscribe');
+
+        $loop->run();
+
+        $this->assertSame(0, $messages, 'no frame is read once the signal is in');
+        $this->assertSame(0, $client->reads);
+        $this->assertSame([SIGTERM], $calls);
+        $this->assertTrue($client->closed);
+        $this->assertSame($previous, pcntl_signal_get_handler(SIGTERM));
+    }
+
+    private function requirePosixKill(): void
+    {
+        $this->requirePcntl();
+        if (!function_exists('posix_kill')) {
+            $this->markTestSkipped('posix extension not loaded');
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        if (function_exists('pcntl_signal')) {
+            pcntl_signal(SIGTERM, SIG_DFL);
+            pcntl_signal(SIGINT, SIG_DFL);
+            pcntl_async_signals(false);
+        }
+        parent::tearDown();
+    }
+
+    private function requirePcntl(): void
+    {
+        if (!function_exists('pcntl_signal_get_handler') || !function_exists('pcntl_async_signals')) {
+            $this->markTestSkipped('pcntl extension not loaded');
+        }
+    }
+
     public function test_invalid_method_rejected(): void
     {
         $this->expectException(\InvalidArgumentException::class);
@@ -107,11 +244,14 @@ final class StubClient implements Resp3ClientInterface
     public function send(string $name, mixed ...$args): void
     {
         $this->command($name, ...$args);
+        if ($this->onSend !== null) ($this->onSend)(strtoupper($name));
     }
 
     /** @var list<string> */
     public array $commandsSent = [];
     public bool $closed = false;
+    public int $reads = 0;
+    public ?\Closure $onSend = null;
 
     /** @param  list<mixed>  $replies */
     public function __construct(public array $replies) {}
@@ -124,6 +264,7 @@ final class StubClient implements Resp3ClientInterface
 
     public function readNext(): mixed
     {
+        $this->reads++;
         return array_shift($this->replies);
     }
 
