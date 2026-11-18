@@ -334,8 +334,17 @@ pool with up to 5 retries (exponential backoff capped at 200ms).
 
 `'cluster_read_replicas' => true` routes read commands (`GET`, `MGET`,
 `HGET`, `HGETALL`, etc) to a random replica for the slot. Writes
-always go to the master. Fresh replica connections get a one-shot
-`READONLY` so they accept reads.
+always go to the master. Replica connections get `READONLY` so they accept
+reads, again after every reconnect.
+
+If the socket fails after a write command went out (read timeout, dropped
+connection), the command is not sent again: the caller gets a
+`ConnectionException` with `requestSent` set, because the server may have
+run it. phpredis does not resend either. Read-only commands are retried
+within the retry budget, which phpredis does not do, and so is any command
+that failed before it was written. A `MULTI` or `WATCH` lost with its
+socket is reported by one exception (`sessionLost`) and never continued on
+another node connection.
 
 ### Hash tags for multi-key commands
 
@@ -393,6 +402,13 @@ If the `pcntl` extension is loaded, SIGTERM and SIGINT break the loop
 and clean up. That makes `php artisan` consumers behave well under
 process supervisors (Horizon, Supervisor, systemd) without orphan
 connections.
+
+The loop installs its own `SIGTERM` and `SIGINT` handlers while it runs.
+When it ends it closes its connection, restores the handlers and the
+async-signals setting that were in place before, then hands each caught
+signal to the previous handler (for a default handler it re-raises the
+signal; an ignored signal is dropped), so a worker's own shutdown logic
+still runs.
 
 For cluster mode, regular `subscribe`/`psubscribe` still raise
 `BadMethodCallException`: the global pub/sub bus does not scale across
@@ -470,6 +486,14 @@ query. The seed list is rotated on every failed attempt so a dead
 sentinel does not block subsequent tries. No background pub/sub on
 `+switch-master`; the next command is what notices.
 
+After a failover the client sends a command again on the new master only
+when it is safe: nothing of it reached the server, or it cannot change data
+(read commands, `PING`, `ECHO`). Any other command whose request went out
+fails with a `ConnectionException` (`requestSent`), as in phpredis. A
+`MULTI` or `WATCH` lost with its connection is reported by one exception
+(`sessionLost`) and never continued on the new master; the next `EXEC`
+fails without being sent.
+
 Sentinel queries are configured separately from the data plane and,
 like phpredis `RedisSentinel`, default to plaintext without a username.
 Set `'sentinel_scheme' => 'tls'` (or `'sentinel_ssl' => [...]` with
@@ -530,6 +554,12 @@ make sentinel-down    # tears down manually
   the Redis spec); design channel names so the prefix lives inside the
   `{hash tag}`.
 - No connection pooling beyond `STREAM_CLIENT_PERSISTENT`.
+- Before each command the client checks, like phpredis, whether the server
+  closed an idle connection, so the command goes out once on a new one
+  instead of into a dead socket. The cost is one non-blocking system call
+  (`stream_select()` with a zero timeout) per command. The check is skipped
+  inside `MULTI` / `WATCH` (the next command fails instead) and after a
+  caller-set connection state such as `SELECT` or `CLIENT SETNAME`.
 - Cross-slot multi-key commands (`MGET`, `MSET`, transactions) and
   multi-channel `ssubscribe()` calls are rejected; use hash tags to
   colocate keys or channels. The cache driver's `many()` and

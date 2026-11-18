@@ -14,6 +14,12 @@ minor and are called out in the entry.
   They apply to every seed and to rediscovery after a failover. The default
   is unchanged: plaintext with an optional password, as with phpredis. With
   plaintext sentinels the master address they return is trusted as is.
+- `ConnectionException::$requestSent`: true when the failure came after the
+  whole command (for a pipeline, its first command) was written, so the
+  server may have run it; false for failures in connect, handshake or write.
+- `ConnectionException::$sessionLost`: true when a `MULTI` or `WATCH` was
+  open on the socket that failed, or the command was refused because such a
+  socket was lost earlier; the command must not be retried on a new socket.
 
 ### Security
 
@@ -31,8 +37,32 @@ minor and are called out in the entry.
   working unsigned.
 - Entries written to APCu before this release fail the check once and are
   read from the server again.
+- `DEBUG` is no longer treated as a read-only command (it was replayed and
+  could go to a replica).
+- A caller's `CLIENT SETNAME`, like `SELECT`, marks the connection as
+  changed by the caller: no silent reconnect and no persistent-socket reuse.
 
 ### Fixed
+
+- Cluster: a write command whose request already went out is no longer sent
+  again after a read timeout or a dropped connection; the caller gets a
+  `ConnectionException`. Read-only commands and failures before the request
+  was written are still retried.
+- Cluster: after a `MOVED` reply the retry goes to the slot's new owner,
+  always a master.
+- Cluster: `READONLY` is sent again on a replica connection after a
+  reconnect.
+- Cluster: `CLUSTER SHARDS` parsing uses `tls-port` when TLS is on, skips
+  replicas that are not online and prefers the online master.
+- Sentinel: after a failover a batch is sent again only when nothing of it
+  reached the server, or when it cannot change data; a transaction
+  (`MULTI`, `WATCH`) is never continued on a new connection.
+- A connection the server closed while idle is noticed before the next
+  command is written, and the command goes out once on a new connection, as
+  phpredis does. Inside `MULTI` / `WATCH` the next command fails instead.
+- Pub/sub: the subscription loop restores the previous `SIGTERM` / `SIGINT`
+  handlers and the async-signals setting when it ends, and passes a caught
+  signal on to the previous handler after closing its connection.
 
 - Sentinel connections: pub/sub subscriptions now go to the current master.
   `Resp3Connection::newSubscribeClient()` was private, so the sentinel
