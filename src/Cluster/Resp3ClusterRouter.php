@@ -30,7 +30,7 @@ final class Resp3ClusterRouter
     /** @var array<int, list<string>> slot -> replica "host:port" list */
     private array $replicas = [];
 
-    /** @var array<string, true> READONLY already sent on these node addresses. */
+    /** @var array<string, ?int> Node address -> connection id READONLY was sent on. */
     private array $readonlySent = [];
 
     private bool $topologyLoaded = false;
@@ -58,7 +58,10 @@ final class Resp3ClusterRouter
      * Send one command. Routes by slot and retries inside the maxRetries
      * budget on: MOVED (update slot map), ASK (one-shot ASKING redirect),
      * TRYAGAIN and LOADING (same node after a backoff), CLUSTERDOWN (reload
-     * topology, then backoff), and socket errors. Any other error reply is
+     * topology, then backoff), and socket errors. A socket error after a
+     * write command went out is thrown at once (the node is dropped), since
+     * the server may have run it, and so is one that took a MULTI or WATCH
+     * with it (ConnectionException::$sessionLost). Any other error reply is
      * returned as a RedisException value; when the budget runs out on a
      * retryable error that last error reply is returned.
      */
@@ -78,14 +81,26 @@ final class Resp3ClusterRouter
             $addr   = $askingNext ?? $this->pickAddrForSlot($slot, $isRead);
             $client = $this->connectionFor($addr, $isRead);
 
+            $commandSent = false;
             try {
                 if ($askingNext !== null) {
                     $client->command('ASKING');
                 }
+                $commandSent = true;
                 $reply = $client->command($name, ...$args);
             } catch (ConnectionException $e) {
                 // Hard socket error: drop the node and retry on a fresh map.
-                unset($this->nodes[$addr]);
+                unset($this->nodes[$addr], $this->readonlySent[$addr]);
+                if ($e->sessionLost) {
+                    // A MULTI or WATCH died with the socket: never continue
+                    // the caller's session on another one.
+                    throw $e;
+                }
+                if ($commandSent && $e->requestSent && !CommandClassifier::isReadOnly($upper)) {
+                    // The write may have run; resending could apply it twice.
+                    // phpredis does not resend after a timeout either.
+                    throw $e;
+                }
                 $this->reloadTopology();
                 $askingNext = null;
                 $lastError  = null;  // let the connection failure surface, not an older reply
@@ -113,6 +128,10 @@ final class Resp3ClusterRouter
                     if ($reply->prefix === 'MOVED') {
                         // Update the slot map; treat as authoritative for now.
                         $this->masters[$redirect['slot']] = $newAddr;
+                        // Retry on the slot's new owner (a master), also for
+                        // commands whose keys extractKeys() does not know.
+                        $slot       = $redirect['slot'];
+                        $isRead     = false;
                         $askingNext = null;
                     } else {
                         // ASK: one-shot redirect, don't touch the slot map.
@@ -225,7 +244,7 @@ final class Resp3ClusterRouter
             try {
                 return $this->connectionFor($addr, isReplica: false)->capabilities();
             } catch (ConnectionException $e) {
-                unset($this->nodes[$addr]);
+                unset($this->nodes[$addr], $this->readonlySent[$addr]);
                 $errors[] = "{$addr}: " . $e->getMessage();
             }
         }
@@ -316,16 +335,28 @@ final class Resp3ClusterRouter
             $slotsMap = $shard['slots'] ?? [];
             $nodes    = $shard['nodes'] ?? [];
 
+            // Prefer the online master; a master in another state is used only
+            // when the shard has no online one. Replicas count only when online.
             $masterAddr = null;
+            $fallbackMaster = null;
             $replicaAddrs = [];
             foreach ($nodes as $n) {
-                $addr = ($n['endpoint'] ?? $n['ip'] ?? '127.0.0.1') . ':' . ($n['port'] ?? 6379);
+                $port = $this->tls
+                    ? ($n['tls-port'] ?? $n['port'] ?? 6379)
+                    : ($n['port'] ?? 6379);
+                $addr   = ($n['endpoint'] ?? $n['ip'] ?? '127.0.0.1') . ':' . $port;
+                $online = ($n['health'] ?? 'online') === 'online';
                 if (($n['role'] ?? '') === 'master') {
-                    $masterAddr = $addr;
-                } else {
+                    if ($online) {
+                        $masterAddr ??= $addr;
+                    } else {
+                        $fallbackMaster ??= $addr;
+                    }
+                } elseif ($online) {
                     $replicaAddrs[] = $addr;
                 }
             }
+            $masterAddr ??= $fallbackMaster;
             if ($masterAddr === null) continue;
 
             // slotsMap is a flat list of pairs: [start1, end1, start2, end2, ...]
@@ -397,10 +428,13 @@ final class Resp3ClusterRouter
             );
         }
         $client = $this->nodes[$addr];
-        if ($isReplica && !isset($this->readonlySent[$addr])) {
+        // READONLY is per socket: send it again once the client reconnected.
+        if ($isReplica && !($client->isConnected()
+            && array_key_exists($addr, $this->readonlySent)
+            && $this->readonlySent[$addr] === $client->connectionId())) {
             $reply = $client->command('READONLY');
             if (!($reply instanceof RedisException)) {
-                $this->readonlySent[$addr] = true;
+                $this->readonlySent[$addr] = $client->connectionId();
             }
         }
         return $client;

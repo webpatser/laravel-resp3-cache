@@ -15,7 +15,8 @@ namespace Resp3\Laravel\Tests\Support;
  * Two markers change that: a reply starting with "!" is sent unprompted
  * (after a short pause, without waiting for the client to write), and the
  * reply "~" closes the connection. Everything the client wrote is kept and
- * available through received().
+ * available through received(); waitFor() blocks until a close or an
+ * unprompted reply has happened.
  */
 final class FakeRespServer
 {
@@ -40,9 +41,10 @@ final class FakeRespServer
         file_put_contents($script, self::childScript());
         $this->scriptPath = $script;
         $this->logPath = tempnam(sys_get_temp_dir(), 'r3-fakelog-');
+        $this->eventPath = tempnam(sys_get_temp_dir(), 'r3-fakeevt-');
 
         $this->process = proc_open(
-            [PHP_BINARY, $script, base64_encode(json_encode($connections, JSON_THROW_ON_ERROR)), $this->logPath],
+            [PHP_BINARY, $script, base64_encode(json_encode($connections, JSON_THROW_ON_ERROR)), $this->logPath, $this->eventPath],
             [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $this->pipes,
         );
@@ -62,12 +64,35 @@ final class FakeRespServer
 
     private string $logPath;
 
+    private string $eventPath;
+
     /** Raw bytes the client has sent so far, across all connections. */
     public function received(): string
     {
         clearstatcache(true, $this->logPath);
 
         return (string) @file_get_contents($this->logPath);
+    }
+
+    /**
+     * Wait until the server has done something $count times: "closed" (a
+     * "~" closed the connection) or "pushed" (a "!" reply was written).
+     * Replaces sleeping in tests that need the close or push on the wire.
+     */
+    public function waitFor(string $event, int $count = 1, float $timeout = 5.0): void
+    {
+        $deadline = microtime(true) + $timeout;
+        while (true) {
+            clearstatcache(true, $this->eventPath);
+            $events = explode("\n", trim((string) @file_get_contents($this->eventPath)));
+            if (count(array_keys($events, $event, true)) >= $count) {
+                return;
+            }
+            if (microtime(true) > $deadline) {
+                throw new \RuntimeException("Fake server did not signal {$event} within {$timeout}s");
+            }
+            usleep(2_000);
+        }
     }
 
     public function stop(): void
@@ -82,7 +107,7 @@ final class FakeRespServer
             @proc_close($this->process);
             $this->process = null;
         }
-        foreach ([$this->scriptPath ?? null, $this->logPath ?? null] as $path) {
+        foreach ([$this->scriptPath ?? null, $this->logPath ?? null, $this->eventPath ?? null] as $path) {
             if ($path !== null && file_exists($path)) {
                 @unlink($path);
             }
@@ -111,8 +136,8 @@ final class FakeRespServer
             if ($client === false) { exit(2); }
             $closed = false;
             foreach ($replies as $reply) {
-                if ($reply === '~') { fclose($client); $closed = true; break; }
-                if ($reply[0] === '!') { usleep(100000); fwrite($client, substr($reply, 1)); continue; }
+                if ($reply === '~') { fclose($client); file_put_contents($argv[3], "closed\n", FILE_APPEND); $closed = true; break; }
+                if ($reply[0] === '!') { usleep(100000); fwrite($client, substr($reply, 1)); file_put_contents($argv[3], "pushed\n", FILE_APPEND); continue; }
                 $chunk = fread($client, 65536);
                 if ($chunk === '' || $chunk === false) { break; }
                 file_put_contents($argv[2], $chunk, FILE_APPEND);

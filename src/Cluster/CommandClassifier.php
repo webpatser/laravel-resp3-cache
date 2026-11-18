@@ -33,7 +33,9 @@ final class CommandClassifier
         'ZLEXCOUNT' => true,
         // generic
         'EXISTS' => true, 'TYPE' => true, 'TTL' => true, 'PTTL' => true,
-        'OBJECT' => true, 'DEBUG' => true,
+        'OBJECT' => true,
+        // Not DEBUG: DEBUG SLEEP, RELOAD and SET-ACTIVE-EXPIRE have side
+        // effects, so it must never be replayed or sent to a replica.
     ];
 
     public static function isReadOnly(string $command): bool

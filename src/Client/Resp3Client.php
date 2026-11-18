@@ -62,6 +62,12 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
     private bool $watching = false;
     private bool $tainted = false;
 
+    /** READONLY or READWRITE was sent: the idle check must not swap the socket under the caller. */
+    private bool $callerSocketState = false;
+
+    /** The socket closed without an error reaching the caller while a MULTI or WATCH was open. */
+    private bool $sessionLost = false;
+
     public function __construct(
         private readonly string $host = '127.0.0.1',
         private readonly int $port = 6379,
@@ -86,20 +92,38 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
      */
     public function command(string $name, mixed ...$args): mixed
     {
-        $this->ensureConnected();
-        $this->noteSessionState($name, $args);
-        $this->write(CommandEncoder::encode([$name, ...$args]));
-        $reply = $this->readReply();
+        $this->refuseLostSession();
+        $sessionOpen = $this->inMulti || $this->watching;
+        try {
+            $this->checkIdleSocket();
+            $this->ensureConnected();
+            $this->noteSessionState($name, $args);
+            $this->write(CommandEncoder::encode([$name, ...$args]));
+            try {
+                $reply = $this->readReply();
+            } catch (ConnectionException $e) {
+                // The command is on the wire; the server may have run it.
+                throw ConnectionException::afterRequestSent($e);
+            }
+        } catch (ConnectionException $e) {
+            throw $sessionOpen ? ConnectionException::inLostSession($e) : $e;
+        }
         $this->flushPushes();
         return $reply;
     }
 
     public function send(string $name, mixed ...$args): void
     {
-        $this->ensureConnected();
-        // Replies read later through readNext() are outside our bookkeeping.
-        $this->tainted = true;
-        $this->write(CommandEncoder::encode([$name, ...$args]));
+        $this->refuseLostSession();
+        $sessionOpen = $this->inMulti || $this->watching;
+        try {
+            $this->ensureConnected();
+            // Replies read later through readNext() are outside our bookkeeping.
+            $this->tainted = true;
+            $this->write(CommandEncoder::encode([$name, ...$args]));
+        } catch (ConnectionException $e) {
+            throw $sessionOpen ? ConnectionException::inLostSession($e) : $e;
+        }
     }
 
     /**
@@ -113,18 +137,32 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
         if ($commands === []) {
             return [];
         }
-        $this->ensureConnected();
+        $this->refuseLostSession();
+        $sessionOpen = $this->inMulti || $this->watching;
+        try {
+            $this->checkIdleSocket();
+            $this->ensureConnected();
 
-        $payload = '';
-        foreach ($commands as $cmd) {
-            $this->noteSessionState((string) ($cmd[0] ?? ''), array_slice($cmd, 1));
-            $payload .= CommandEncoder::encode($cmd);
-        }
-        $this->write($payload);
+            $payload = '';
+            $firstCommandEnd = null;
+            foreach ($commands as $cmd) {
+                $this->noteSessionState((string) ($cmd[0] ?? ''), array_slice($cmd, 1));
+                $payload .= CommandEncoder::encode($cmd);
+                $firstCommandEnd ??= strlen($payload);
+            }
+            // Once the first command is fully written the server may run it.
+            $this->write($payload, $firstCommandEnd);
 
-        $out = [];
-        for ($i = 0, $n = count($commands); $i < $n; $i++) {
-            $out[] = $this->readReply();
+            $out = [];
+            try {
+                for ($i = 0, $n = count($commands); $i < $n; $i++) {
+                    $out[] = $this->readReply();
+                }
+            } catch (ConnectionException $e) {
+                throw ConnectionException::afterRequestSent($e);
+            }
+        } catch (ConnectionException $e) {
+            throw $sessionOpen ? ConnectionException::inLostSession($e) : $e;
         }
         $this->flushPushes();
         return $out;
@@ -185,7 +223,11 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
             throw new ConnectionException('Unexpected reply with no command outstanding');
         }
         if ($eof) {
+            // A MULTI or WATCH dies with the socket; remember it so the next
+            // command does not continue it on a new one.
+            $lost = $this->inMulti || $this->watching;
             $this->close();
+            $this->sessionLost = $lost;
         }
         return $pushes;
     }
@@ -246,6 +288,7 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
         $this->parser = self::newParser();
         $this->pendingPushes = [];
         $this->resetSessionState();
+        $this->sessionLost = false;
     }
 
     /**
@@ -315,6 +358,11 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
                 }
             } catch (\Throwable $e) {
                 $this->close();
+                if ($e instanceof ConnectionException && $e->requestSent) {
+                    // A handshake or connect hook command (CLIENT TRACKING)
+                    // was on the wire, the caller's command never was.
+                    throw new ConnectionException($e->getMessage(), $e->getCode(), $e, requestSent: false);
+                }
                 throw $e;
             }
 
@@ -480,7 +528,24 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
         return $reply;
     }
 
-    private function write(string $payload): void
+    /**
+     * Write the whole payload. $sentFrom is the end of the first command
+     * of a pipeline; a write failure sets requestSent once the first
+     * command may be complete on the server.
+     *
+     * Linux send() returns the bytes it copied before an error and fails
+     * only when it copied none, so $offset is exact: requestSent is true
+     * when the first command was written before the failure, false when
+     * zero bytes (or only part of the first command) went out. A BSD or
+     * macOS send() that hits a reset reports the error, not the bytes it
+     * already copied, so the count of the failed call cannot be trusted
+     * there: requestSent stays true when that call reached past the first
+     * command's end. Every failed call covers the rest of the payload, so
+     * on BSD a failed pipeline of two or more commands always reports true.
+     * A lone command that failed while writing never arrived whole, so the
+     * server never ran it.
+     */
+    private function write(string $payload, ?int $sentFrom = null): void
     {
         $remaining = strlen($payload);
         $offset = 0;
@@ -488,7 +553,12 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
             $written = @fwrite($this->socket, substr($payload, $offset, $remaining));
             if ($written === false || $written === 0) {
                 $this->close();
-                throw new ConnectionException('Socket write failed or connection closed');
+                $countKnown = PHP_OS_FAMILY === 'Linux';
+                throw new ConnectionException(
+                    'Socket write failed or connection closed',
+                    requestSent: $sentFrom !== null
+                        && ($offset >= $sentFrom || (!$countKnown && $offset + $remaining > $sentFrom)),
+                );
             }
             $offset    += $written;
             $remaining -= $written;
@@ -549,6 +619,50 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
     }
 
     /**
+     * The check phpredis runs before every write: a server that closed an
+     * idle socket (failover, timeout, restart) is noticed before the command
+     * goes out, so the command is sent once on a new connection instead of
+     * into the dead socket. Pushes waiting on the socket (invalidations,
+     * pub/sub) are read and handed to the listeners first, dead socket or
+     * not.
+     *
+     * Cost: one zero-timeout stream_select() per command; a read only when
+     * bytes or a close are waiting. Skipped inside MULTI or WATCH (that
+     * session must never move to a new socket) and after send() or a
+     * session-changing command, where replies may still be due, and after
+     * READONLY/READWRITE, which the cluster router re-sends only when it
+     * sees the socket change before the command.
+     */
+    private function checkIdleSocket(): void
+    {
+        if (!is_resource($this->socket) || $this->inMulti || $this->watching || $this->tainted || $this->callerSocketState) {
+            return;
+        }
+
+        $read = [$this->socket];
+        $write = $except = null;
+        if (@stream_select($read, $write, $except, 0, 0) !== 1) {
+            return;
+        }
+
+        // Closes the socket on EOF; throws (nothing sent) on a stray reply.
+        $pushes = $this->drainPushes();
+        if ($pushes !== [] && $this->collectsPushes()) {
+            $this->pendingPushes = [...$this->pendingPushes, ...$pushes];
+            $this->flushPushes();
+        }
+    }
+
+    /** An open MULTI or WATCH is never continued on a new socket: refuse the next command once. */
+    private function refuseLostSession(): void
+    {
+        if ($this->sessionLost) {
+            $this->sessionLost = false;
+            throw new ConnectionException('Connection lost inside MULTI or WATCH; the command was not sent', sessionLost: true);
+        }
+    }
+
+    /**
      * Hand pushes read during the last command() or pipeline() to the
      * listeners: all of them to the tracking listener first, then to the
      * user's, so a throwing user listener cannot skip an invalidation.
@@ -596,8 +710,13 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
             $this->watching = true;
         } elseif ($name === 'UNWATCH') {
             $this->watching = false;
+        } elseif ($name === 'READONLY' || $name === 'READWRITE') {
+            // Per-socket state the caller (the cluster router) re-applies
+            // itself after it notices a reconnect.
+            $this->callerSocketState = true;
         } elseif (in_array($name, self::TAINTING, true)
-            || ($name === 'CLIENT' && strtoupper((string) ($args[0] ?? '')) === 'REPLY')) {
+            // SETNAME: like SELECT, caller-set state a silent reconnect would drop.
+            || ($name === 'CLIENT' && in_array(strtoupper((string) ($args[0] ?? '')), ['REPLY', 'SETNAME'], true))) {
             $this->tainted = true;
         }
     }
@@ -607,6 +726,7 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
         $this->inMulti = false;
         $this->watching = false;
         $this->tainted = false;
+        $this->callerSocketState = false;
     }
 
     /** Whether __destruct() may leave the persistent socket for the next request. */
