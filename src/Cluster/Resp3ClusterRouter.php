@@ -67,12 +67,23 @@ final class Resp3ClusterRouter
      */
     public function command(string $name, mixed ...$args): mixed
     {
+        return $this->routed($name, $args);
+    }
+
+    /**
+     * The command() retry loop. $askingNext starts it on an ASK target,
+     * $forceMaster on the slot's master even for a read with replica reads on.
+     *
+     * @param  list<mixed>  $args
+     */
+    private function routed(string $name, array $args, ?string $askingNext = null, bool $forceMaster = false): mixed
+    {
         $upper   = strtoupper($name);
         $keys    = $this->extractKeys($upper, $args);
         $slot    = $this->resolveSlotForKeys($upper, $keys);
-        $isRead  = $this->readReplicas && CommandClassifier::isReadOnly($upper);
+        $isRead  = !$forceMaster && $this->readReplicas && CommandClassifier::isReadOnly($upper);
 
-        $askingNext = null;          // "host:port" if next command must use ASKING
+        // $askingNext: "host:port" if next command must use ASKING
         $delayMs    = 10;
         $lastError  = null;          // last retryable error reply seen
         $lastFailure = null;         // ConnectionException of the last attempt, if any
@@ -211,6 +222,128 @@ final class Resp3ClusterRouter
         $addr   = $this->pickAddrForSlot($slot, isRead: false);
         $client = $this->connectionFor($addr, isReplica: false);
         return $client->pipeline($commands);
+    }
+
+    /**
+     * MGET over keys in any number of slots: one MGET per slot, and the
+     * MGETs of all slots a node owns go out as one pipeline. K keys in S
+     * slots over N nodes cost N round trips instead of S. Values come back
+     * in key order.
+     *
+     * MGET only reads, so a slot is sent again on its own through the
+     * command() retry loop when its reply is a MOVED (to the new owner), an
+     * ASK (with ASKING to the target, slot map untouched), TRYAGAIN, LOADING
+     * or CLUSTERDOWN, or when its node's socket failed (node dropped,
+     * topology reloaded). The other slots of the batch are not resent. A
+     * socket that took a MULTI or WATCH with it throws, as in command(). Any
+     * other error reply ends the call: the first one in key order is
+     * returned as a RedisException value.
+     *
+     * @param  list<string|int>  $keys
+     * @return list<mixed>|RedisException
+     */
+    public function mgetAcrossSlots(array $keys): array|RedisException
+    {
+        if ($keys === []) {
+            return [];
+        }
+        $keys = array_map('strval', array_values($keys));
+
+        /** @var array<int, list<int>> $positions slot -> key positions, slots in first-seen order */
+        $positions = [];
+        foreach ($keys as $i => $key) {
+            $positions[CRC16::slot($key)][] = $i;
+        }
+
+        $isRead = $this->readReplicas;  // MGET is read-only
+        /** @var array<string, list<int>> $byNode */
+        $byNode = [];
+        foreach (array_keys($positions) as $slot) {
+            $byNode[$this->pickAddrForSlot($slot, $isRead)][] = $slot;
+        }
+
+        $values = array_fill(0, count($keys), null);
+        $errors = [];
+        foreach ($byNode as $addr => $slots) {
+            $slotKeys = [];
+            foreach ($slots as $slot) {
+                $slotKeys[$slot] = array_map(fn (int $i) => $keys[$i], $positions[$slot]);
+            }
+
+            $replies = null;
+            try {
+                $replies = $this->connectionFor($addr, $isRead)->pipeline(
+                    array_map(fn (int $slot) => ['MGET', ...$slotKeys[$slot]], $slots)
+                );
+            } catch (ConnectionException $e) {
+                unset($this->nodes[$addr], $this->readonlySent[$addr]);
+                if ($e->sessionLost) {
+                    throw $e;
+                }
+                // MGET only reads: sending the slots again cannot apply anything twice.
+                $this->reloadTopology();
+            }
+
+            foreach ($slots as $index => $slot) {
+                $reply = $replies === null
+                    ? $this->routed('MGET', $slotKeys[$slot])
+                    : $this->retryMgetSlot($slotKeys[$slot], $replies[$index]);
+
+                if ($reply instanceof RedisException) {
+                    $errors[$slot] = $reply;
+                    continue;
+                }
+                if (is_array($reply)) {
+                    foreach ($positions[$slot] as $n => $i) {
+                        $values[$i] = $reply[$n] ?? null;
+                    }
+                }
+            }
+        }
+
+        foreach (array_keys($positions) as $slot) {
+            if (isset($errors[$slot])) {
+                return $errors[$slot];
+            }
+        }
+
+        return $values;
+    }
+
+    /**
+     * The final reply for one slot of mgetAcrossSlots(): $reply itself, or
+     * the result of sending that slot's MGET again on a redirect or a
+     * retryable error.
+     *
+     * @param  list<string>  $slotKeys
+     */
+    private function retryMgetSlot(array $slotKeys, mixed $reply): mixed
+    {
+        if (!($reply instanceof RedisException)) {
+            return $reply;
+        }
+
+        switch ($reply->prefix) {
+            case 'MOVED':
+            case 'ASK':
+                $redirect = RedirectionParser::parse($reply->getMessage());
+                if ($redirect === null) {
+                    return $reply;
+                }
+                $newAddr = "{$redirect['host']}:{$redirect['port']}";
+                if ($reply->prefix === 'MOVED') {
+                    $this->masters[$redirect['slot']] = $newAddr;
+                    return $this->routed('MGET', $slotKeys, forceMaster: true);
+                }
+                return $this->routed('MGET', $slotKeys, askingNext: $newAddr, forceMaster: true);
+
+            case 'TRYAGAIN':
+            case 'LOADING':
+            case 'CLUSTERDOWN':
+                return $this->routed('MGET', $slotKeys);
+        }
+
+        return $reply;
     }
 
     /**

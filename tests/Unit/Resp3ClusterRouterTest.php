@@ -9,6 +9,7 @@ use Resp3\Laravel\Client\Resp3Client;
 use Resp3\Laravel\Cluster\CRC16;
 use Resp3\Laravel\Cluster\Resp3ClusterRouter;
 use Resp3\Laravel\Tests\Support\FakeRespServer;
+use Resp3\RedisException;
 use ReflectionClass;
 
 /**
@@ -279,7 +280,144 @@ final class Resp3ClusterRouterTest extends TestCase
         $this->assertSame('10.0.0.1:7000', $this->prop($plain, 'masters')[100]);
     }
 
+    // ------------------------------------------------------------------ MGET across slots
+
+    public function test_mget_across_slots_sends_one_pipeline_per_node(): void
+    {
+        $this->assertCount(4, array_unique(array_map(CRC16::slot(...), ['a', 'b', 'c', 'd'])));
+
+        // Each node answers exactly one request after HELLO, with the replies
+        // to both of its slots. A further request is read but never logged,
+        // so both MGETs in received() means one round trip per node.
+        $nodeA = $this->server([[FakeRespServer::HELLO, self::mget('va') . self::mget(null)]]);
+        $nodeB = $this->server([[FakeRespServer::HELLO, self::mget('vb') . self::mget('vd')]]);
+        $a = "127.0.0.1:{$nodeA->port}";
+        $b = "127.0.0.1:{$nodeB->port}";
+
+        $router = $this->router($this->server([]));
+        $this->seedOwners($router, $a, ['b' => $b, 'd' => $b]);
+
+        $this->assertSame(['va', 'vb', null, 'vd'], $router->mgetAcrossSlots(['a', 'b', 'c', 'd']));
+        $this->assertSame(2, substr_count($nodeA->received(), "\r\nMGET\r\n"));
+        $this->assertSame(2, substr_count($nodeB->received(), "\r\nMGET\r\n"));
+        $this->assertStringContainsString("MGET\r\n\$1\r\na\r\n", $nodeA->received());
+        $this->assertStringContainsString("MGET\r\n\$1\r\nc\r\n", $nodeA->received());
+    }
+
+    public function test_mget_across_slots_with_no_keys_sends_nothing(): void
+    {
+        $router = $this->router($this->server([]));
+
+        $this->assertSame([], $router->mgetAcrossSlots([]));
+        $this->assertSame([], $this->prop($router, 'nodes'));
+    }
+
+    public function test_mget_across_slots_follows_moved_for_that_slot_only(): void
+    {
+        $owner = $this->server([[FakeRespServer::HELLO, self::mget('vc')]]);
+        $moved = '-MOVED ' . CRC16::slot('c') . " 127.0.0.1:{$owner->port}\r\n";
+        $stale = $this->server([[FakeRespServer::HELLO, self::mget('va') . $moved]]);
+
+        $router = $this->router($this->server([]));
+        $this->seedMasters($router, "127.0.0.1:{$stale->port}");
+
+        $this->assertSame(['va', 'vc'], $router->mgetAcrossSlots(['a', 'c']));
+        $this->assertSame(2, substr_count($stale->received(), "\r\nMGET\r\n"), 'the slot of a is not resent');
+        $this->assertSame(1, substr_count($owner->received(), "\r\nMGET\r\n"));
+        $this->assertStringContainsString("MGET\r\n\$1\r\nc\r\n", $owner->received());
+        $this->assertSame("127.0.0.1:{$owner->port}", $this->prop($router, 'masters')[CRC16::slot('c')]);
+    }
+
+    public function test_mget_across_slots_follows_ask_without_touching_the_slot_map(): void
+    {
+        $target = $this->server([[FakeRespServer::HELLO, "+OK\r\n", self::mget('vc')]]);
+        $ask    = '-ASK ' . CRC16::slot('c') . " 127.0.0.1:{$target->port}\r\n";
+        $node   = $this->server([[FakeRespServer::HELLO, self::mget('va') . $ask]]);
+        $addr   = "127.0.0.1:{$node->port}";
+
+        $router = $this->router($this->server([]));
+        $this->seedMasters($router, $addr);
+
+        $this->assertSame(['va', 'vc'], $router->mgetAcrossSlots(['a', 'c']));
+        $this->assertSame(2, substr_count($node->received(), "\r\nMGET\r\n"));
+        $this->assertSame(1, substr_count($target->received(), "\r\nASKING\r\n"));
+        $this->assertSame(1, substr_count($target->received(), "\r\nMGET\r\n"));
+        $this->assertSame($addr, $this->prop($router, 'masters')[CRC16::slot('c')]);
+    }
+
+    public function test_mget_across_slots_retries_the_slots_of_a_node_that_timed_out(): void
+    {
+        $owner = $this->server([[FakeRespServer::HELLO, self::mget('va'), self::mget('vc')]]);
+        $seed  = $this->server([[FakeRespServer::HELLO, self::shards("127.0.0.1:{$owner->port}")]]);
+        $node  = $this->server([[FakeRespServer::HELLO, ':']]);
+
+        $router = $this->router($seed);
+        $this->seedMasters($router, "127.0.0.1:{$node->port}");
+
+        $this->assertSame(['va', 'vc'], $router->mgetAcrossSlots(['a', 'c']));
+        $this->assertSame(2, substr_count($node->received(), "\r\nMGET\r\n"));
+        $this->assertSame(1, substr_count($node->received(), "\r\nHELLO\r\n"), 'the timed out node is not asked again');
+        $this->assertSame(2, substr_count($owner->received(), "\r\nMGET\r\n"));
+    }
+
+    public function test_mget_across_slots_is_not_retried_after_a_lost_watch(): void
+    {
+        $node = $this->server([
+            [FakeRespServer::HELLO, "+OK\r\n"],
+            [FakeRespServer::HELLO, self::mget('va') . self::mget('vc')],
+        ]);
+        $addr = "127.0.0.1:{$node->port}";
+        $seed = $this->server([[FakeRespServer::HELLO, self::shards($addr)]]);
+
+        $router = $this->router($seed);
+        $this->seedMasters($router, $addr);
+
+        $this->assertSame('OK', $router->command('WATCH', 'k'));
+        try {
+            $router->mgetAcrossSlots(['a', 'c']); // read timeout
+            $this->fail('MGET was retried on a socket without the WATCH');
+        } catch (ConnectionException $e) {
+            $this->assertTrue($e->sessionLost);
+        }
+        $this->assertSame(1, substr_count($node->received(), "\r\nHELLO\r\n"), 'no second connection for a retry');
+    }
+
+    public function test_mget_across_slots_returns_a_final_error_reply_without_resending(): void
+    {
+        $node = $this->server([[FakeRespServer::HELLO, self::mget('va') . "-ERR boom\r\n"]]);
+
+        $router = $this->router($this->server([]));
+        $this->seedMasters($router, "127.0.0.1:{$node->port}");
+
+        $reply = $router->mgetAcrossSlots(['a', 'c']);
+        $this->assertInstanceOf(RedisException::class, $reply);
+        $this->assertSame('ERR', $reply->prefix);
+        $this->assertSame(2, substr_count($node->received(), "\r\nMGET\r\n"));
+    }
+
     // ------------------------------------------------------------------ helpers
+
+    /** @param array<string, string> $owners key => "host:port"; every other slot belongs to $default */
+    private function seedOwners(Resp3ClusterRouter $router, string $default, array $owners): void
+    {
+        $masters = array_fill(0, 16384, $default);
+        foreach ($owners as $key => $addr) {
+            $masters[CRC16::slot((string) $key)] = $addr;
+        }
+        $reflection = new ReflectionClass($router);
+        $reflection->getProperty('masters')->setValue($router, $masters);
+        $reflection->getProperty('topologyLoaded')->setValue($router, true);
+    }
+
+    /** MGET reply: an array of bulk strings, RESP3 null for a missing key. */
+    private static function mget(?string ...$values): string
+    {
+        $out = '*' . count($values) . "\r\n";
+        foreach ($values as $value) {
+            $out .= $value === null ? "_\r\n" : '$' . strlen($value) . "\r\n{$value}\r\n";
+        }
+        return $out;
+    }
 
     /** @param list<array<string, mixed>> $shards */
     private function ingestShards(Resp3ClusterRouter $router, array $shards): void

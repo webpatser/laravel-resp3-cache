@@ -9,24 +9,50 @@ use Resp3\Laravel\Client\ServerCapabilities;
 use Resp3\Laravel\Cluster\CRC16;
 use Resp3\Laravel\Cluster\Resp3ClusterRouter;
 use Resp3\Laravel\Connections\Resp3ClusterConnection;
+use Resp3\Laravel\Tests\Support\FakeRespServer;
+use ReflectionClass;
 
 /**
  * many() and putMany() on a cluster connection must never send a
- * multi-key command whose keys hash to different slots. The connection is a
- * stub that records commands; no server is involved.
+ * multi-key command whose keys hash to different slots. many() runs against
+ * scripted fake nodes; the putMany() tests use a stub connection that
+ * records commands, with no server involved.
  */
 final class Resp3StoreClusterGroupingTest extends TestCase
 {
+    /** @var list<FakeRespServer> */
+    private array $servers = [];
+
+    protected function tearDown(): void
+    {
+        foreach ($this->servers as $server) {
+            $server->stop();
+        }
+        $this->servers = [];
+    }
+
     public function test_fixture_keys_hash_as_expected(): void
     {
         $this->assertNotSame(CRC16::slot('a'), CRC16::slot('b'));
         $this->assertSame(CRC16::slot('{t}x'), CRC16::slot('{t}y'));
     }
 
-    public function test_many_sends_one_mget_per_slot(): void
+    public function test_many_sends_one_pipelined_batch_per_node(): void
     {
-        $conn = $this->connection(['a' => 's:1:"A";', 'b' => 's:1:"B";', '{t}x' => 's:2:"TX";', '{t}y' => 's:2:"TY";']);
-        $store = $this->store($conn);
+        $this->assertCount(4, array_unique(array_map(CRC16::slot(...), ['a', '{t}x', 'b', 'missing'])));
+
+        // Each node answers exactly one request after HELLO, with the replies
+        // to all of its slots. A further request is read but never logged, so
+        // finding every MGET of a node in received() means the node got them
+        // in one round trip (one MGET per slot, all in one pipeline).
+        $nodeA = $this->server([[FakeRespServer::HELLO, self::mgetReply('s:1:"A";') . self::mgetReply('s:2:"TX";', 's:2:"TY";')]]);
+        $nodeB = $this->server([[FakeRespServer::HELLO, self::mgetReply('s:1:"B";') . self::mgetReply(null)]]);
+        $a = "127.0.0.1:{$nodeA->port}";
+        $b = "127.0.0.1:{$nodeB->port}";
+
+        $router = new Resp3ClusterRouter([['host' => '127.0.0.1', 'port' => 1]], timeout: 0.3, maxRetries: 3);
+        $this->seedOwners($router, $a, ['b' => $b, 'missing' => $b]);
+        $store = $this->store(new Resp3ClusterConnection($router));
 
         $result = $store->many(['a', '{t}x', 'b', '{t}y', 'missing']);
 
@@ -37,12 +63,10 @@ final class Resp3StoreClusterGroupingTest extends TestCase
         $this->assertSame('TY', $result['{t}y']);
         $this->assertNull($result['missing']);
 
-        $mgets = $this->commandsNamed($conn, 'MGET');
-        $this->assertGreaterThanOrEqual(3, count($mgets), 'a, b, {t} and missing live in at least 3 slots');
-        foreach ($mgets as $args) {
-            $this->assertCount(1, array_unique(array_map(CRC16::slot(...), $args)), 'one slot per MGET');
-        }
-        $this->assertContains(['{t}x', '{t}y'], array_map(fn ($a) => array_values($a), $mgets));
+        $this->assertSame(2, substr_count($nodeA->received(), "\r\nMGET\r\n"), 'both slots of node A in one round trip');
+        $this->assertSame(2, substr_count($nodeB->received(), "\r\nMGET\r\n"), 'both slots of node B in one round trip');
+        $this->assertStringContainsString("MGET\r\n\$4\r\n{t}x\r\n\$4\r\n{t}y\r\n", $nodeA->received(), 'one MGET for the {t} slot');
+        $this->assertStringContainsString("MGET\r\n\$7\r\nmissing\r\n", $nodeB->received());
     }
 
     public function test_many_with_no_keys_sends_nothing(): void
@@ -138,6 +162,34 @@ final class Resp3StoreClusterGroupingTest extends TestCase
                 };
             }
         };
+    }
+
+    /** @param list<list<string>> $script */
+    private function server(array $script): FakeRespServer
+    {
+        return $this->servers[] = new FakeRespServer($script);
+    }
+
+    /** @param array<string, string> $owners key => "host:port"; every other slot belongs to $default */
+    private function seedOwners(Resp3ClusterRouter $router, string $default, array $owners): void
+    {
+        $masters = array_fill(0, 16384, $default);
+        foreach ($owners as $key => $addr) {
+            $masters[CRC16::slot((string) $key)] = $addr;
+        }
+        $reflection = new ReflectionClass($router);
+        $reflection->getProperty('masters')->setValue($router, $masters);
+        $reflection->getProperty('topologyLoaded')->setValue($router, true);
+    }
+
+    /** MGET reply: an array of bulk strings, RESP3 null for a missing key. */
+    private static function mgetReply(?string ...$values): string
+    {
+        $out = '*' . count($values) . "\r\n";
+        foreach ($values as $value) {
+            $out .= $value === null ? "_\r\n" : '$' . strlen($value) . "\r\n{$value}\r\n";
+        }
+        return $out;
     }
 
     /** @return list<list<string>> argument lists of every recorded command with this name */

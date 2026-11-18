@@ -88,6 +88,19 @@ class Resp3ClusterConnection extends Resp3Connection
         return $this->transactionResult($replies, $execReply);
     }
 
+    /**
+     * MGET over keys in any slots (mget() keeps the CROSSSLOT check): one
+     * pipeline per node, values in key order. One CommandExecuted event for
+     * the whole call, like mget(); a final error reply throws ServerException.
+     *
+     * @param  list<string>  $keys
+     * @return list<mixed>
+     */
+    public function mgetAcrossSlots(array $keys): array
+    {
+        return $this->dispatch('mget', $keys, fn () => $this->router->mgetAcrossSlots($keys));
+    }
+
     public function discard()
     {
         $this->multiBuffer = null;

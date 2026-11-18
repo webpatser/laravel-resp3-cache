@@ -25,7 +25,8 @@ use Resp3\Laravel\Tracking\TrackingConfig;
  *
  * - putMany(): one atomic MSETEX (Redis 8.4.4+, Valkey 9.1+), else
  *   MULTI/SETEX/EXEC on a single node, else one put() per key on a cluster.
- * - many(): one MGET per slot on a cluster instead of a CROSSSLOT error.
+ * - many(): one MGET per slot on a cluster instead of a CROSSSLOT error,
+ *   the MGETs of one node sent as one pipeline.
  * - add(): plain `SET key value EX ttl NX` instead of a Lua script.
  * - lock(): Resp3Lock, which releases with DELEX and refreshes with SET IFEQ.
  * - putIfEquals(): compare-and-set with `SET ... IFEQ`.
@@ -119,24 +120,14 @@ class Resp3Store extends RedisStore
             return parent::many($keys);
         }
 
-        // Group by slot so every MGET stays on one node.
-        $bySlot = [];
-        foreach ($keys as $key) {
-            $bySlot[CRC16::slot($this->prefix.$key)][] = $key;
-        }
-
-        $found = [];
-        foreach ($bySlot as $slotKeys) {
-            $values = $connection->mget(array_map(fn ($key) => $this->prefix.$key, $slotKeys));
-            foreach ($slotKeys as $index => $key) {
-                $value = $values[$index] ?? null;
-                $found[$key] = $value !== null ? $this->connectionAwareUnserialize($value, $connection) : null;
-            }
-        }
+        // One MGET per slot, pipelined per node: one round trip per node.
+        $keys = array_values($keys);
+        $values = $connection->mgetAcrossSlots(array_map(fn ($key) => $this->prefix.$key, $keys));
 
         $results = [];
-        foreach ($keys as $key) {
-            $results[$key] = $found[$key];
+        foreach ($keys as $index => $key) {
+            $value = $values[$index] ?? null;
+            $results[$key] = $value !== null ? $this->connectionAwareUnserialize($value, $connection) : null;
         }
 
         return $results;
