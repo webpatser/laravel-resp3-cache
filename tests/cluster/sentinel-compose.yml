@@ -4,16 +4,29 @@
 #   - replicas 6501-6502
 #   - sentinels 26500-26502
 #
-# Networking: each container maps its port to the host and the Redis
-# replica nodes announce 127.0.0.1 so the macOS host plus the sentinels
-# all see the same address. Sentinel boot is sensitive to address
-# resolution; if you change ports also update sentinel-setup.sh.
+# Networking: every node joins the network namespace of the `netns`
+# holder container, which publishes all six ports to the host. Inside
+# that namespace 127.0.0.1 reaches every node, and the same 127.0.0.1
+# ports are reachable from the macOS host, so the addresses sentinels
+# report work for the test client too. `network_mode: host` does not
+# work here: on Docker Desktop those ports stay inside the VM. The
+# holder outlives the nodes, so the tests can kill and restart a node.
+# If you change ports also update sentinel-setup.sh.
 
 services:
+  netns:
+    image: valkey/valkey:8
+    container_name: r3-sentinel-netns
+    entrypoint: ["sleep", "infinity"]
+    ports:
+      - "127.0.0.1:6500-6502:6500-6502"
+      - "127.0.0.1:26500-26502:26500-26502"
+
   valkey-master:
     image: valkey/valkey:8
     container_name: r3-sentinel-master
-    ports: ["6500:6500"]
+    network_mode: "service:netns"
+    depends_on: [netns]
     command: >-
       valkey-server
       --port 6500
@@ -29,7 +42,7 @@ services:
   valkey-replica-1:
     image: valkey/valkey:8
     container_name: r3-sentinel-replica-1
-    ports: ["6501:6501"]
+    network_mode: "service:netns"
     depends_on:
       valkey-master: { condition: service_healthy }
     command: >-
@@ -44,12 +57,11 @@ services:
       test: ["CMD", "valkey-cli", "-p", "6501", "ping"]
       interval: 2s
       retries: 10
-    network_mode: host
 
   valkey-replica-2:
     image: valkey/valkey:8
     container_name: r3-sentinel-replica-2
-    ports: ["6502:6502"]
+    network_mode: "service:netns"
     depends_on:
       valkey-master: { condition: service_healthy }
     command: >-
@@ -64,12 +76,11 @@ services:
       test: ["CMD", "valkey-cli", "-p", "6502", "ping"]
       interval: 2s
       retries: 10
-    network_mode: host
 
   sentinel-1:
     image: valkey/valkey:8
     container_name: r3-sentinel-1
-    ports: ["26500:26500"]
+    network_mode: "service:netns"
     depends_on:
       valkey-master: { condition: service_healthy }
     entrypoint: ["sh", "-c"]
@@ -90,12 +101,11 @@ services:
       test: ["CMD", "valkey-cli", "-p", "26500", "ping"]
       interval: 2s
       retries: 10
-    network_mode: host
 
   sentinel-2:
     image: valkey/valkey:8
     container_name: r3-sentinel-2
-    ports: ["26501:26501"]
+    network_mode: "service:netns"
     depends_on:
       valkey-master: { condition: service_healthy }
     entrypoint: ["sh", "-c"]
@@ -116,12 +126,11 @@ services:
       test: ["CMD", "valkey-cli", "-p", "26501", "ping"]
       interval: 2s
       retries: 10
-    network_mode: host
 
   sentinel-3:
     image: valkey/valkey:8
     container_name: r3-sentinel-3
-    ports: ["26502:26502"]
+    network_mode: "service:netns"
     depends_on:
       valkey-master: { condition: service_healthy }
     entrypoint: ["sh", "-c"]
@@ -142,4 +151,3 @@ services:
       test: ["CMD", "valkey-cli", "-p", "26502", "ping"]
       interval: 2s
       retries: 10
-    network_mode: host

@@ -55,6 +55,9 @@ minor and are called out in the entry.
 
 ### Fixed
 
+- Test stack: `make sentinel-up` now works on Docker Desktop for macOS (all
+  nodes share one published network namespace instead of `network_mode: host`),
+  and `make sentinel-test` also runs `SentinelReplicaReadsTest.php`.
 - Cluster: a write command whose request already went out is no longer sent
   again after a read timeout or a dropped connection; the caller gets a
   `ConnectionException`. Read-only commands and failures before the request

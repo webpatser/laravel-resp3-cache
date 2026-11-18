@@ -5,6 +5,7 @@ namespace Resp3\Laravel\Tests\Feature;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Redis;
 use Orchestra\Testbench\TestCase;
+use Resp3\Laravel\Client\Resp3Client;
 use Resp3\Laravel\Resp3ServiceProvider;
 
 /**
@@ -12,10 +13,8 @@ use Resp3\Laravel\Resp3ServiceProvider;
  * topology (1 master 6500, 2 replicas 6501-6502, 3 sentinels 26500-26502,
  * service name 'mymaster'). Skips if no sentinel reachable.
  *
- * The "did the read actually land on a replica?" assertion uses MONITOR on
- * each replica container; the test issues a batch of GETs and asserts at
- * least one was observed by a replica. Random selection means a single GET
- * is a coin flip; ten gets makes the false-negative rate negligible.
+ * The "did the read actually land on a replica?" assertion counts GETs per
+ * node with CONFIG RESETSTAT and INFO commandstats (exact, no timing).
  */
 final class SentinelReplicaReadsTest extends TestCase
 {
@@ -80,53 +79,87 @@ final class SentinelReplicaReadsTest extends TestCase
         $this->assertSame(['a' => '1', 'b' => '2', 'c' => '3'], Cache::many(['a', 'b', 'c']));
     }
 
+    /**
+     * Contract (Resp3SentinelConnection::command): with sentinel_read_replicas
+     * on and healthy replicas, every read-only command goes to a randomly
+     * picked replica; the master only sees reads when the pool has no usable
+     * replica. So all GETs land on the replicas together and none on the
+     * master. The split between the two replicas is random and not asserted.
+     *
+     * Measured with per-node command statistics (CONFIG RESETSTAT, then
+     * INFO commandstats), which are exact and need no timing.
+     */
     public function test_replica_actually_serves_reads(): void
     {
-        // Open a MONITOR pipe on each replica BEFORE issuing any GETs.
-        $monitors = [];
-        foreach ([6501, 6502] as $port) {
-            $cmd = sprintf(
-                "valkey-cli -p %d --timeout 2 monitor 2>/dev/null",
-                $port,
-            );
-            $proc = popen($cmd, 'r');
-            if ($proc === false) {
-                $this->markTestSkipped("Could not popen monitor on $port");
-            }
-            stream_set_blocking($proc, false);
-            $monitors[$port] = $proc;
-        }
+        $reads = 20;
 
+        Cache::put('rep-read', 'present', 60);
+        // Block until both replicas acknowledged the write (bounded at 2 s),
+        // so the replica reads below see the value. WAIT is a write-path
+        // command and runs on the master socket that issued the SET.
+        $acked = Redis::connection()->command('WAIT', [2, 2000]);
+        $this->assertSame(2, $acked, 'Both replicas must acknowledge the write');
+
+        $nodes = $this->nodeClients();
         try {
-            Cache::put('rep-read', 'present', 60);
-            usleep(100_000);
-            for ($i = 0; $i < 20; $i++) {
-                Cache::get('rep-read');
+            $roles = [];
+            foreach ($nodes as $port => $client) {
+                $role = $client->command('ROLE');
+                $this->assertIsArray($role, "ROLE failed on $port");
+                $roles[$port] = (string) $role[0];
+                $this->assertNotInstanceOf(
+                    \Resp3\RedisException::class,
+                    $client->command('CONFIG', 'RESETSTAT'),
+                    "CONFIG RESETSTAT failed on $port",
+                );
             }
-            // Drain the monitor streams briefly.
-            usleep(200_000);
+            $masters  = array_keys($roles, 'master', true);
+            $replicas = array_keys($roles, 'slave', true);
+            $this->assertCount(1, $masters, 'Expected exactly one master among 6500-6502');
+            $this->assertCount(2, $replicas, 'Expected two replicas among 6500-6502');
 
-            $sawReplicaRead = false;
-            foreach ($monitors as $port => $proc) {
-                $buf = '';
-                while (($chunk = fread($proc, 4096)) !== false && $chunk !== '') {
-                    $buf .= $chunk;
-                }
-                if (str_contains($buf, 'GET') && str_contains($buf, 'rep-read')) {
-                    $sawReplicaRead = true;
-                    break;
-                }
+            for ($i = 0; $i < $reads; $i++) {
+                $this->assertSame('present', Cache::get('rep-read'));
             }
 
-            $this->assertTrue(
-                $sawReplicaRead,
-                'Expected at least one GET to land on a replica (6501 or 6502) under random selection across 20 reads'
+            $calls = [];
+            foreach ($nodes as $port => $client) {
+                $calls[$port] = $this->getCalls($client);
+            }
+
+            $this->assertSame(0, $calls[$masters[0]], 'Master served GETs: ' . json_encode($calls));
+            $this->assertSame(
+                $reads,
+                $calls[$replicas[0]] + $calls[$replicas[1]],
+                'Replicas together must serve every GET: ' . json_encode($calls),
             );
         } finally {
-            foreach ($monitors as $proc) {
-                @pclose($proc);
+            foreach ($nodes as $client) {
+                $client->close();
             }
         }
+    }
+
+    /** @return array<int, Resp3Client> Direct clients to 6500-6502, keyed by port. */
+    private function nodeClients(): array
+    {
+        $clients = [];
+        foreach ([6500, 6501, 6502] as $port) {
+            $clients[$port] = new Resp3Client(host: '127.0.0.1', port: $port, timeout: 2.0);
+        }
+        return $clients;
+    }
+
+    /** cmdstat_get:calls=N from INFO commandstats; 0 when GET never ran since the reset. */
+    private function getCalls(Resp3Client $client): int
+    {
+        $info = $client->command('INFO', 'commandstats');
+        if ($info instanceof \Resp3\VerbatimString) {
+            $info = $info->value;
+        }
+        $this->assertIsString($info, 'INFO commandstats did not return a string');
+
+        return preg_match('/^cmdstat_get:calls=(\d+)/m', $info, $m) === 1 ? (int) $m[1] : 0;
     }
 
     public function test_replica_outage_falls_back_to_master(): void

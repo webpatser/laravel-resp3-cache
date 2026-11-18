@@ -44,6 +44,7 @@ sentinel-down:
 	tests/cluster/sentinel-teardown.sh
 
 sentinel-test: sentinel-up
+	-$(PHP) vendor/bin/phpunit tests/Feature/SentinelReplicaReadsTest.php
 	-$(PHP) vendor/bin/phpunit tests/Feature/SentinelTest.php
 	@$(MAKE) sentinel-down
 
