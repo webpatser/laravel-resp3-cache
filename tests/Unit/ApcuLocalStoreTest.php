@@ -19,14 +19,14 @@ final class ApcuLocalStoreTest extends TestCase
     protected function setUp(): void
     {
         if (ApcuLocalStore::available()) {
-            apcu_delete(new APCUIterator('/^resp3ct(-ns)?:unit-scope/', APC_ITER_KEY));
+            apcu_delete(new APCUIterator('/^resp3ct(-ns|:v2)?:unit-scope/', APC_ITER_KEY));
         }
     }
 
     protected function tearDown(): void
     {
         if (ApcuLocalStore::available()) {
-            apcu_delete(new APCUIterator('/^resp3ct(-ns)?:unit-scope/', APC_ITER_KEY));
+            apcu_delete(new APCUIterator('/^resp3ct(-ns|:v2)?:unit-scope/', APC_ITER_KEY));
         }
     }
 
@@ -93,7 +93,7 @@ final class ApcuLocalStoreTest extends TestCase
         $store = $this->store('s3cret');
         $store->set('a', 'one');
 
-        apcu_store('resp3ct:unit-scope:ns:b', apcu_fetch($this->entryName('a')));
+        apcu_store('resp3ct:v2:unit-scope:ns:b', apcu_fetch($this->entryName('a')));
 
         $this->assertNull($store->get('b'));
     }
@@ -103,8 +103,51 @@ final class ApcuLocalStoreTest extends TestCase
         $store = $this->store('');
         $store->set('a', 'one');
 
-        $this->assertSame('one', apcu_fetch($this->entryName('a')));
+        $this->assertSame('one', apcu_fetch($this->entryName('a', signed: false)));
         $this->assertSame('one', $store->get('a'));
+    }
+
+    // ------------------------------------------------------------------ rolling deploy
+
+    public function test_a_signed_value_is_not_stored_under_the_unsigned_entry_name(): void
+    {
+        // v0.7.0 workers sharing the segment read that name as a plain value.
+        $this->store('s3cret')->set('a', 'one');
+
+        $this->assertFalse(apcu_exists('resp3ct:unit-scope:ns:a'));
+        $this->assertSame('one', $this->store('s3cret')->get('a'));
+    }
+
+    public function test_a_signed_store_never_reads_an_unsigned_entry(): void
+    {
+        apcu_store('resp3ct:unit-scope:ns:a', 'plain');
+
+        $this->assertNull($this->store('s3cret')->get('a'));
+    }
+
+    public function test_switching_namespace_drops_the_previous_entries_of_both_formats(): void
+    {
+        apcu_store('resp3ct-ns:unit-scope:'.getmypid(), 'old');
+        apcu_store('resp3ct:unit-scope:old:a', 'unsigned');
+        apcu_store('resp3ct:v2:unit-scope:old:b', 'signed');
+
+        $this->store('s3cret');
+
+        $this->assertFalse(apcu_exists('resp3ct:unit-scope:old:a'));
+        $this->assertFalse(apcu_exists('resp3ct:v2:unit-scope:old:b'));
+    }
+
+    public function test_clear_and_delete_remove_signed_entries(): void
+    {
+        $store = $this->store('s3cret');
+        $store->set('a', 'one');
+        $store->set('b', 'two');
+
+        $store->delete('a');
+        $this->assertFalse(apcu_exists('resp3ct:v2:unit-scope:ns:a'));
+
+        $store->clear();
+        $this->assertFalse(apcu_exists('resp3ct:v2:unit-scope:ns:b'));
     }
 
     private function store(string $secret): ApcuLocalStore
@@ -121,10 +164,11 @@ final class ApcuLocalStoreTest extends TestCase
         return $store;
     }
 
-    private function entryName(string $key): string
+    private function entryName(string $key, bool $signed = true): string
     {
+        $prefix = $signed ? 'resp3ct:v2:' : 'resp3ct:';
         $names = [];
-        foreach (new APCUIterator('/^resp3ct:unit-scope:ns:'.preg_quote($key, '/').'$/', APC_ITER_KEY) as $entry) {
+        foreach (new APCUIterator('/^'.preg_quote($prefix.'unit-scope:ns:'.$key, '/').'$/', APC_ITER_KEY) as $entry) {
             $names[] = $entry['key'];
         }
         $this->assertCount(1, $names, 'entry name is listable from the segment');

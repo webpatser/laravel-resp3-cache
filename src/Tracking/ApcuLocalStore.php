@@ -36,6 +36,10 @@ final class ApcuLocalStore implements LocalStore
 {
     private const TAG_BYTES = 32;
 
+    private const UNSIGNED_PREFIX = 'resp3ct:';
+
+    private const SIGNED_PREFIX = 'resp3ct:v2:';
+
     /** Domain separation: the app key also derives the scope. */
     private const TAG_LABEL = 'resp3ct-value-v1';
 
@@ -126,7 +130,8 @@ final class ApcuLocalStore implements LocalStore
         $marker = 'resp3ct-ns:'.$this->scope.':'.getmypid();
         $previous = apcu_fetch($marker, $found);
         if ($found && is_string($previous) && $previous !== $namespace) {
-            self::deletePrefix($this->prefixFor($previous));
+            // The marker is shared across versions: drop both entry formats.
+            self::deletePattern('/^resp3ct:(v2:)?'.preg_quote($this->scope.':'.$previous.':', '/').'/s');
         }
         if ($this->namespace !== null && $this->namespace !== $previous) {
             self::deletePrefix($this->entryPrefix);
@@ -137,9 +142,15 @@ final class ApcuLocalStore implements LocalStore
         $this->entryPrefix = $this->prefixFor($namespace);
     }
 
+    /**
+     * Signed entries carry a versioned prefix: a v0.7.0 worker sharing the
+     * segment during a rolling deploy reads `resp3ct:` names as plain values
+     * and must never see a tag plus value. Unsigned entries keep the v0.7.0
+     * name, since their format did not change.
+     */
     private function prefixFor(string $namespace): string
     {
-        return 'resp3ct:'.$this->scope.':'.$namespace.':';
+        return ($this->secret === '' ? self::UNSIGNED_PREFIX : self::SIGNED_PREFIX).$this->scope.':'.$namespace.':';
     }
 
     private function tag(string $name, string $value): string
@@ -149,6 +160,11 @@ final class ApcuLocalStore implements LocalStore
 
     private static function deletePrefix(string $prefix): void
     {
-        apcu_delete(new APCUIterator('/^'.preg_quote($prefix, '/').'/s', APC_ITER_KEY));
+        self::deletePattern('/^'.preg_quote($prefix, '/').'/s');
+    }
+
+    private static function deletePattern(string $pattern): void
+    {
+        apcu_delete(new APCUIterator($pattern, APC_ITER_KEY));
     }
 }
