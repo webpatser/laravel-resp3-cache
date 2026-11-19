@@ -7,6 +7,47 @@ minor and are called out in the entry.
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.8.0] - 2026-11-19
+
+Hardens Sentinel and cluster failover (no blind resend of writes), signs
+client-side cache values in the APCu local store, and makes
+`Cache::tags()` work on the `resp3` store.
+
+### Upgrade
+
+From 0.7.0. Requirements are unchanged: PHP ^8.4 and ext-resp3 ^0.2.
+
+- No config change is required. Three optional sentinel keys are new:
+  `sentinel_scheme` (default none, plaintext), `sentinel_ssl` (default
+  `false`) and `sentinel_username` (default `null`).
+- Sentinel and cluster: a write or Lua command (including `EVAL`) whose
+  request was already written when the connection was lost is no longer
+  sent a second time after a failover or restart. It throws
+  `ConnectionException` with `$requestSent` true. Callers that relied on
+  the silent retry must handle it, and retry themselves only when the
+  command is safe to repeat. Read-only commands and commands that failed
+  before they were written are still retried.
+- A connection lost inside `MULTI` or `WATCH` throws a
+  `ConnectionException` with `$sessionLost` true and a message that starts
+  with "Connection lost inside MULTI or WATCH". Laravel treats "Connection
+  lost" as a lost connection, so a queue worker stops on it (by default)
+  and the supervisor restarts it.
+- Client-side caching with the APCu local store: values are signed with an
+  HMAC keyed by the app key. `local_store` `auto` picks APCu only when an
+  app key is set and otherwise falls back to the array store. An explicit
+  `apcu` without an app key keeps working, unsigned. No APCu flush is
+  needed at deploy: signed entries use the prefix `resp3ct:v2:`, so 0.7.0
+  and 0.8.0 workers never read each other's signed entries, and the old
+  ones expire by their TTL.
+- `Cache::tags()` on the `resp3` store is now supported (it threw before).
+  A tag flush removes only the entries it read from the tag sets.
+- `DEBUG` is no longer classified as a read-only command, so it is not
+  replayed and does not go to a replica. `CLIENT SETNAME` now marks the
+  socket as changed by the caller: no silent reconnect and no
+  persistent-socket reuse, as with `SELECT`.
+
 ### Added
 
 - Sentinel: `sentinel_scheme`, `sentinel_ssl` and `sentinel_username`
@@ -20,23 +61,31 @@ minor and are called out in the entry.
 - `ConnectionException::$sessionLost`: true when a `MULTI` or `WATCH` was
   open on the socket that failed, or the command was refused because such a
   socket was lost earlier; the command must not be retried on a new socket.
-
-### Security
-
-- Client-side tracking, `apcu` local store: values in the APCu local store
-  are signed with an HMAC keyed by the app key and bound to the entry name;
-  an entry that fails the check is deleted and read as a miss. Other code
-  under the same PHP-FPM master cannot forge a value or move it to another
-  entry; it can still read entries, delete them, and replay an earlier value
-  of the same entry.
+- `Resp3ClusterConnection::mgetAcrossSlots(array $keys): array`: `MGET`
+  over keys in any slots (`mget()` keeps the `CROSSSLOT` check). It sends
+  one pipeline per node, returns the values in key order, emits one
+  `mget` command event and throws `ServerException` on a final error reply.
 
 ### Changed
 
+- Sentinel and cluster: a command that cannot be proven safe to repeat is
+  no longer sent again when its request already went out before the
+  connection was lost (read timeout, dropped connection, failover). The
+  caller gets a `ConnectionException` with `$requestSent` true, because the
+  server may have run it. This covers writes and Lua commands such as
+  `EVAL`. Read-only commands and failures before the request was written
+  are still retried. On Sentinel, a batch is sent again only when nothing
+  of it reached the server or it cannot change data, and a transaction
+  (`MULTI`, `WATCH`) is never continued on a new connection.
 - The `auto` local store picks APCu only when an app key is set, otherwise
   the array store. An explicit `apcu` setting without an app key keeps
   working unsigned.
-- Entries written to APCu before this release fail the check once and are
-  read from the server again.
+- Client-side tracking, `apcu` local store: signed entries use the entry
+  prefix `resp3ct:v2:`, so entries written by 0.7.0 are never read by
+  0.8.0 and the reverse (a 0.7.0 worker sharing the segment during a
+  rolling deploy never reads a signed value as a plain one). Old entries
+  expire by their TTL. Unsigned entries (explicit `apcu` without an app
+  key) keep the `resp3ct:` prefix.
 - `DEBUG` is no longer treated as a read-only command (it was replayed and
   could go to a replica).
 - Cluster: `many()` sends one pipeline per node instead of one `MGET` round
@@ -52,32 +101,28 @@ minor and are called out in the entry.
   the idle-connection check now also applies to replica connections.
 - A caller's `CLIENT SETNAME`, like `SELECT`, marks the connection as
   changed by the caller: no silent reconnect and no persistent-socket reuse.
+- Dev dependencies: `orchestra/testbench` also allows `^11.0`.
 
 ### Fixed
 
 - Test stack: `make sentinel-up` now works on Docker Desktop for macOS (all
   nodes share one published network namespace instead of `network_mode: host`),
   and `make sentinel-test` also runs `SentinelReplicaReadsTest.php`.
-- Cluster: a write command whose request already went out is no longer sent
-  again after a read timeout or a dropped connection; the caller gets a
-  `ConnectionException`. Read-only commands and failures before the request
-  was written are still retried.
 - Cluster: after a `MOVED` reply the retry goes to the slot's new owner,
   always a master.
 - Cluster: `READONLY` is sent again on a replica connection after a
   reconnect.
 - Cluster: `CLUSTER SHARDS` parsing uses `tls-port` when TLS is on, skips
   replicas that are not online and prefers the online master.
-- Sentinel: after a failover a batch is sent again only when nothing of it
-  reached the server, or when it cannot change data; a transaction
-  (`MULTI`, `WATCH`) is never continued on a new connection.
+- Cluster, replica reads: a replica whose connect or `READONLY` fails no
+  longer throws past the retry budget; the read is retried, on another
+  replica or the master instead of the replica that just failed.
 - A connection the server closed while idle is noticed before the next
   command is written, and the command goes out once on a new connection, as
   phpredis does. Inside `MULTI` / `WATCH` the next command fails instead.
 - Pub/sub: the subscription loop restores the previous `SIGTERM` / `SIGINT`
   handlers and the async-signals setting when it ends, and passes a caught
   signal on to the previous handler after closing its connection.
-
 - Sentinel connections: pub/sub subscriptions now go to the current master.
   `Resp3Connection::newSubscribeClient()` was private, so the sentinel
   override never ran and subscriptions used the configured host.
@@ -89,13 +134,21 @@ minor and are called out in the entry.
   entries it read from the tag sets instead of deleting the sets. Each
   chunk is removed from the tag sets before its values are deleted, so an
   entry re-tagged while the flush runs keeps its reference and a later
-  flush still finds it; at worst a stale reference is left for pruning.
-  On a cluster,
-  stale-tag pruning only sees tags on one node.
+  flush still finds it; at worst a stale reference is left for pruning. On
+  a cluster, stale-tag pruning only sees tags on one node.
 - `Resp3Lock::refresh()` declared a typed `?int $seconds` parameter, which
   is incompatible with the untyped `RedisLock::refresh($seconds = null)` on
   Laravel 12 and 13 and caused a fatal error when the class was loaded. The
   parameter is untyped again; behaviour is unchanged.
+
+### Security
+
+- Client-side tracking, `apcu` local store: values in the APCu local store
+  are signed with an HMAC keyed by the app key and bound to the entry name;
+  an entry that fails the check is deleted and read as a miss. Other code
+  under the same PHP-FPM master cannot forge a value or move it to another
+  entry; it can still read entries, delete them, and replay an earlier value
+  of the same entry.
 
 ## [0.7.0] - 2026-10-03
 
@@ -584,7 +637,8 @@ driver backed by the [ext-resp3][php-resp3] C parser.
 - No Pub/Sub (`subscribe`, `psubscribe` throw `BadMethodCallException`).
 - No connection pooling beyond `STREAM_CLIENT_PERSISTENT`.
 
-[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.6.0...v0.6.1
 [0.1.0]: https://github.com/webpatser/laravel-resp3-cache/releases/tag/v0.1.0

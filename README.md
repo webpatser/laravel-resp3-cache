@@ -7,8 +7,8 @@ parse responses through the C extension instead of pure-PHP code.
 
 > [!NOTE]
 > Status: v0.x, pre-launch. API may change. Breaking changes land in 0.x
-> minors and are listed in the [changelog](./CHANGELOG.md). Version 0.7
-> needs ext-resp3 ^0.2; see the upgrade notes there.
+> minors and are listed in the [changelog](./CHANGELOG.md). Versions 0.7
+> and 0.8 need ext-resp3 ^0.2; see the upgrade notes there.
 
 ## Quickstart
 
