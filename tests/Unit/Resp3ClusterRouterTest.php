@@ -91,16 +91,77 @@ final class Resp3ClusterRouterTest extends TestCase
     {
         $replica = $this->server([
             [FakeRespServer::HELLO, "+OK\r\n", '~'],
-            [FakeRespServer::HELLO, "+OK\r\n", "\$1\r\nv\r\n"],
+            [FakeRespServer::HELLO, "+OK\r\n", "\$1\r\nw\r\n"],
         ]);
         $replicaAddr = "127.0.0.1:{$replica->port}";
-        $seed = $this->server([[FakeRespServer::HELLO, self::shards('127.0.0.1:1', [$replicaAddr])]]);
+        $master = $this->server([[FakeRespServer::HELLO, "\$1\r\nv\r\n"]]);
+        $masterAddr = "127.0.0.1:{$master->port}";
+        $seed = $this->server([[FakeRespServer::HELLO, self::shards($masterAddr, [$replicaAddr])]]);
 
         $router = $this->router($seed, readReplicas: true);
-        $this->seedMasters($router, '127.0.0.1:1', [$replicaAddr]);
+        $this->seedMasters($router, $masterAddr, [$replicaAddr]);
+
+        // The retry of the failed read goes to the master; the next read
+        // reconnects to the replica.
+        $this->assertSame('v', $router->command('GET', 'k'));
+        $this->assertSame('w', $router->command('GET', 'k'));
+        $this->assertSame(2, substr_count($replica->received(), "\r\nREADONLY\r\n"));
+    }
+
+    public function test_read_is_retried_on_the_master_when_the_replica_connect_fails(): void
+    {
+        $dead = $this->server([]);
+        $dead->stop();
+        $deadAddr = "127.0.0.1:{$dead->port}";
+        $master = $this->server([[FakeRespServer::HELLO, "\$1\r\nv\r\n"]]);
+        $masterAddr = "127.0.0.1:{$master->port}";
+        // A stale topology still lists the dead replica as online.
+        $seed = $this->server([[FakeRespServer::HELLO, self::shards($masterAddr, [$deadAddr])]]);
+
+        $router = $this->router($seed, readReplicas: true);
+        $this->seedMasters($router, $masterAddr, [$deadAddr]);
 
         $this->assertSame('v', $router->command('GET', 'k'));
-        $this->assertSame(2, substr_count($replica->received(), "\r\nREADONLY\r\n"));
+        $this->assertStringNotContainsString('READONLY', $master->received());
+    }
+
+    public function test_read_is_retried_on_the_master_when_a_dropped_replica_does_not_reconnect(): void
+    {
+        $replica = $this->server([[FakeRespServer::HELLO, "+OK\r\n", "\$1\r\na\r\n"]]);
+        $replicaAddr = "127.0.0.1:{$replica->port}";
+        $master = $this->server([[FakeRespServer::HELLO, "\$1\r\nb\r\n"]]);
+        $masterAddr = "127.0.0.1:{$master->port}";
+        $seed = $this->server([[FakeRespServer::HELLO, self::shards($masterAddr, [$replicaAddr])]]);
+
+        $router = $this->router($seed, readReplicas: true);
+        $this->seedMasters($router, $masterAddr, [$replicaAddr]);
+
+        $this->assertSame('a', $router->command('GET', 'k'));
+
+        // The replica goes down; the client reconnects lazily, so the next
+        // read resends READONLY on a connect that fails.
+        $replica->stop();
+        $this->prop($router, 'nodes')[$replicaAddr]->close();
+
+        $this->assertSame('b', $router->command('GET', 'k'));
+    }
+
+    public function test_read_moves_to_another_replica_when_one_replica_is_down(): void
+    {
+        $dead = $this->server([]);
+        $dead->stop();
+        $deadAddr = "127.0.0.1:{$dead->port}";
+        $live = $this->server([[FakeRespServer::HELLO, "+OK\r\n", "\$1\r\nv\r\n"]]);
+        $liveAddr = "127.0.0.1:{$live->port}";
+        $master = $this->server([]);
+        $masterAddr = "127.0.0.1:{$master->port}";
+        $seed = $this->server([[FakeRespServer::HELLO, self::shards($masterAddr, [$deadAddr, $liveAddr])]]);
+
+        $router = $this->router($seed, readReplicas: true);
+        $this->seedMasters($router, $masterAddr, [$deadAddr, $liveAddr]);
+
+        $this->assertSame('v', $router->command('GET', 'k'));
+        $this->assertSame('', $master->received(), 'the live replica serves the read');
     }
 
     public function test_readonly_is_sent_again_after_a_replica_socket_reconnects(): void

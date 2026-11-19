@@ -87,13 +87,18 @@ final class Resp3ClusterRouter
         $delayMs    = 10;
         $lastError  = null;          // last retryable error reply seen
         $lastFailure = null;         // ConnectionException of the last attempt, if any
+        $failedAddrs = [];           // nodes whose socket failed during this call
 
         for ($attempt = 0; $attempt < $this->maxRetries; $attempt++) {
-            $addr   = $askingNext ?? $this->pickAddrForSlot($slot, $isRead);
-            $client = $this->connectionFor($addr, $isRead);
+            $addr = $askingNext ?? $this->pickAddrForSlot($slot, $isRead, $failedAddrs);
+            // A read that fell back to the master needs no READONLY.
+            $toReplica = $isRead && ($askingNext !== null || $addr !== ($this->masters[$slot] ?? null));
 
             $commandSent = false;
             try {
+                // Inside the try: a failed connect or READONLY sent nothing
+                // of the command, so it stays retryable.
+                $client = $this->connectionFor($addr, $toReplica);
                 if ($askingNext !== null) {
                     $client->command('ASKING');
                 }
@@ -112,6 +117,9 @@ final class Resp3ClusterRouter
                     // phpredis does not resend after a timeout either.
                     throw $e;
                 }
+                // A read retries on another replica or the master, not on
+                // the replica that just failed.
+                $failedAddrs[] = $addr;
                 $this->reloadTopology();
                 $askingNext = null;
                 $lastError  = null;  // let the connection failure surface, not an older reply
@@ -531,12 +539,21 @@ final class Resp3ClusterRouter
 
     // ------------------------------------------------------------------ routing helpers
 
-    private function pickAddrForSlot(int $slot, bool $isRead): string
+    /**
+     * A random replica of the slot for a read with replica reads on, else
+     * its master. Replicas in $avoid are skipped; with none left the master
+     * serves the read.
+     *
+     * @param  list<string>  $avoid
+     */
+    private function pickAddrForSlot(int $slot, bool $isRead, array $avoid = []): string
     {
         $this->ensureTopology();
-        if ($isRead && isset($this->replicas[$slot]) && $this->replicas[$slot] !== []) {
-            $list = $this->replicas[$slot];
-            return $list[array_rand($list)];
+        if ($isRead && isset($this->replicas[$slot])) {
+            $list = array_values(array_diff($this->replicas[$slot], $avoid));
+            if ($list !== []) {
+                return $list[array_rand($list)];
+            }
         }
         if (!isset($this->masters[$slot])) {
             // Topology has gaps; refresh once and retry.
