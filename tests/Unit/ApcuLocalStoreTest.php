@@ -120,6 +120,8 @@ final class ApcuLocalStoreTest extends TestCase
 
     public function test_a_signed_store_never_reads_an_unsigned_entry(): void
     {
+        $this->requireApcu();
+
         apcu_store('resp3ct:unit-scope:ns:a', 'plain');
 
         $this->assertNull($this->store('s3cret')->get('a'));
@@ -127,6 +129,8 @@ final class ApcuLocalStoreTest extends TestCase
 
     public function test_switching_namespace_drops_the_previous_entries_of_both_formats(): void
     {
+        $this->requireApcu();
+
         apcu_store('resp3ct-ns:unit-scope:'.getmypid(), 'old');
         apcu_store('resp3ct:unit-scope:old:a', 'unsigned');
         apcu_store('resp3ct:v2:unit-scope:old:b', 'signed');
@@ -150,11 +154,16 @@ final class ApcuLocalStoreTest extends TestCase
         $this->assertFalse(apcu_exists('resp3ct:v2:unit-scope:ns:b'));
     }
 
-    private function store(string $secret): ApcuLocalStore
+    private function requireApcu(): void
     {
         if (!extension_loaded('apcu') || !ini_get('apc.enable_cli') || !ApcuLocalStore::available()) {
             $this->markTestSkipped('apcu is not loaded or apc.enable_cli is off');
         }
+    }
+
+    private function store(string $secret): ApcuLocalStore
+    {
+        $this->requireApcu();
 
         // A second store on the same scope must see the first one's entries:
         // clean up in setUp and tearDown, never here.
