@@ -9,6 +9,19 @@ minor and are called out in the entry.
 
 Nothing yet.
 
+## [0.9.0] - 2026-11-22
+
+Moves the package to the latest PHP release only. No code or config
+changes.
+
+### Changed
+
+- **Breaking:** requires PHP 8.6 and ext-resp3 ^0.3 (php-resp3 0.3.0).
+  On PHP 8.4 or 8.5, stay on 0.8.x with ext-resp3 0.2.x.
+- CI tests and builds on PHP 8.6 only, against php-resp3 v0.3.0.
+- README states the PHP version policy: only the latest stable PHP
+  release is supported.
+
 ## [0.8.0] - 2026-11-19
 
 Hardens Sentinel and cluster failover (no blind resend of writes), signs
@@ -637,7 +650,8 @@ driver backed by the [ext-resp3][php-resp3] C parser.
 - No Pub/Sub (`subscribe`, `psubscribe` throw `BadMethodCallException`).
 - No connection pooling beyond `STREAM_CLIENT_PERSISTENT`.
 
-[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.6.0...v0.6.1
