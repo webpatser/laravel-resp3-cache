@@ -6,7 +6,7 @@ here.
 
 ## Local setup
 
-You need PHP 8.4 or 8.5 and the [ext-resp3][php-resp3] extension
+You need PHP 8.6 and the [ext-resp3][php-resp3] extension (^0.3)
 loaded.
 
 ```bash
@@ -52,8 +52,8 @@ A common local setup is Valkey on 6379 and a Redis container on 6380, then
 one run per port. Tests for a feature the server lacks (`MSETEX`,
 `SET IFEQ`, `CLIENT TRACKING`) skip themselves.
 
-CI runs the suite on Valkey 8.1, Valkey 9.1 and Redis 8.10, each on PHP 8.4
-and 8.5, plus the cluster job. The APCu local store tests need
+CI runs the suite on Valkey 8.1, Valkey 9.1 and Redis 8.10 on PHP 8.6,
+plus the cluster job. The APCu local store tests need
 `extension=apcu` and `apc.enable_cli=1`, and a `local_ttl` of at least 1.
 
 ### Cluster and sentinel suites

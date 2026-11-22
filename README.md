@@ -7,14 +7,15 @@ parse responses through the C extension instead of pure-PHP code.
 
 > [!NOTE]
 > Status: v0.x, pre-launch. API may change. Breaking changes land in 0.x
-> minors and are listed in the [changelog](./CHANGELOG.md). Versions 0.7
-> and 0.8 need ext-resp3 ^0.2; see the upgrade notes there.
+> minors and are listed in the [changelog](./CHANGELOG.md). Version 0.9
+> needs PHP 8.6 and ext-resp3 ^0.3; on PHP 8.4 or 8.5, stay on 0.8.x. See
+> the upgrade notes there.
 
 ## Quickstart
 
 ```bash
-# Install the C extension first (PHP 8.4+, ext-resp3 ^0.2)
-pie install webpatser/php-resp3:^0.2
+# Install the C extension first (PHP 8.6, ext-resp3 ^0.3)
+pie install webpatser/php-resp3:^0.3
 
 # Then this Laravel package
 composer require webpatser/laravel-resp3-cache
@@ -286,7 +287,7 @@ php -d extension=/path/to/resp3.so vendor/bin/phpunit --testsuite=Feature
 Feature tests target `127.0.0.1:6379`. Point them at another server with
 `RESP3_TEST_HOST` and `RESP3_TEST_PORT`, for example a Redis container on
 6380 next to Valkey on 6379. CI runs the suite on Valkey 8.1, Valkey 9.1
-and Redis 8.10, each on PHP 8.4 and 8.5, plus the cluster suite. See
+and Redis 8.10 on PHP 8.6, plus the cluster suite. See
 [CONTRIBUTING.md](./CONTRIBUTING.md) for the full setup.
 
 ## What's in v0.1
@@ -582,10 +583,16 @@ make sentinel-down    # tears down manually
 
 | Layer | Versions |
 | ----- | -------- |
-| PHP | 8.4, 8.5 |
+| PHP | 8.6 |
 | Laravel | 11, 12, 13 |
-| ext-resp3 | ^0.2 |
+| ext-resp3 | ^0.3 |
 | Redis or Valkey | 6.0+ (RESP3 capable); optional commands need the versions in [Server features](#server-features) |
+
+## PHP version policy
+
+This package supports only the latest stable PHP release. When a new PHP version is released, the next release of this package requires it and support for the previous PHP version ends. Currently: PHP 8.6.
+
+On PHP 8.4 or 8.5, stay on laravel-resp3-cache 0.8.x with ext-resp3 0.2.x.
 
 ## More
 
