@@ -3,10 +3,15 @@
 namespace Resp3\Laravel\Client;
 
 use Closure;
+use Io\Poll\Backend;
+use Io\Poll\Context;
+use Io\Poll\Event;
+use Io\Poll\PollException;
 use Resp3\Laravel\Tracking\TrackableClient;
 use Resp3\Parser;
 use Resp3\PushMessage;
 use Resp3\RedisException;
+use Time\Duration;
 
 /**
  * Synchronous TCP Redis client backed by the ext-resp3 parser.
@@ -67,6 +72,27 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
 
     /** The socket closed without an error reaching the caller while a MULTI or WATCH was open. */
     private bool $sessionLost = false;
+
+    /**
+     * Read watch on the live socket for the idle check: built at the first
+     * check, reused for every later one, dropped with the socket (its handle
+     * holds a reference that keeps the stream open). The poll(2) backend
+     * holds no kernel object, so nothing leaks across a fork.
+     */
+    private ?Context $readWatch = null;
+
+    /** Context::add() refused the live socket: the idle check is off until the next socket. */
+    private bool $readWatchRefused = false;
+
+    /**
+     * The last read filled the whole buffer. On TLS, OpenSSL can then hold
+     * the rest of the record already decrypted, which the descriptor does
+     * not show as readable (the old select check saw it, Io\Poll does not).
+     */
+    private bool $lastReadFull = false;
+
+    /** Zero wait for the idle check, created once. */
+    private static ?Duration $pollNow = null;
 
     public function __construct(
         private readonly string $host = '127.0.0.1',
@@ -189,6 +215,8 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
             while (true) {
                 $chunk = @fread($this->socket, $this->readBufferSize);
                 if ($chunk === false || $chunk === '') {
+                    // Nothing left in the kernel or in OpenSSL.
+                    $this->lastReadFull = false;
                     $eof = feof($this->socket);
                     break;
                 }
@@ -280,6 +308,7 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
 
     public function close(): void
     {
+        $this->forgetReadWatch();
         if (is_resource($this->socket)) {
             @fclose($this->socket);
         }
@@ -327,6 +356,7 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
     public function __destruct()
     {
         if ($this->reusable()) {
+            $this->forgetReadWatch();
             $this->socket = null;
         } else {
             $this->close();
@@ -411,6 +441,7 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
                 (int) (($this->timeout - floor($this->timeout)) * 1_000_000),
             );
         }
+        $this->forgetReadWatch();
         $this->socket = $socket;
         $this->parser = self::newParser();
         $this->resetSessionState();
@@ -600,6 +631,7 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
             $reason = $meta['timed_out'] ?? false ? 'read timeout' : 'connection closed';
             throw new ConnectionException("Socket read failed: {$reason}");
         }
+        $this->lastReadFull = strlen($chunk) === $this->readBufferSize;
         $this->parser->feed($chunk);
     }
 
@@ -626,12 +658,12 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
      * pub/sub) are read and handed to the listeners first, dead socket or
      * not.
      *
-     * Cost: one zero-timeout stream_select() per command; a read only when
-     * bytes or a close are waiting. Skipped inside MULTI or WATCH (that
-     * session must never move to a new socket) and after send() or a
-     * session-changing command, where replies may still be due, and after
-     * READONLY/READWRITE, which the cluster router re-sends only when it
-     * sees the socket change before the command.
+     * Cost: one zero-timeout Io\Poll wait per command on a watch kept for
+     * the socket's lifetime; a read only when bytes or a close are waiting.
+     * Skipped inside MULTI or WATCH (that session must never move to a new
+     * socket) and after send() or a session-changing command, where replies
+     * may still be due, and after READONLY/READWRITE, which the cluster
+     * router re-sends only when it sees the socket change before the command.
      */
     private function checkIdleSocket(): void
     {
@@ -639,9 +671,7 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
             return;
         }
 
-        $read = [$this->socket];
-        $write = $except = null;
-        if (@stream_select($read, $write, $except, 0, 0) !== 1) {
+        if (!$this->idleSocketReadable()) {
             return;
         }
 
@@ -651,6 +681,57 @@ final class Resp3Client implements Resp3ClientInterface, TrackableClient
             $this->pendingPushes = [...$this->pendingPushes, ...$pushes];
             $this->flushPushes();
         }
+    }
+
+    /**
+     * Whether bytes or a close wait on the live socket, without blocking.
+     *
+     * Same answers as the zero-timeout stream select this replaces: data,
+     * EOF, hangup and socket errors all count as readable (the drain that
+     * follows sorts them out), and a failed wait, EINTR included, counts as
+     * not readable, so the command goes out and any real error surfaces on
+     * its own read or write. Bytes in PHP's stream buffer count, as before.
+     * The select also reported bytes OpenSSL still held after a read
+     * that filled the buffer; Io\Poll does not see those, so a TLS socket
+     * counts as readable after such a read.
+     */
+    private function idleSocketReadable(): bool
+    {
+        if ($this->tls && $this->lastReadFull) {
+            return true;
+        }
+
+        if ($this->readWatch === null) {
+            if ($this->readWatchRefused) {
+                return false;
+            }
+            // Context::add() warns before it throws for a stream it cannot watch.
+            set_error_handler(static fn (): bool => true);
+            try {
+                $watch = new Context(Backend::Poll);
+                $watch->add(new \StreamPollHandle($this->socket), [Event::Read]);
+                $this->readWatch = $watch;
+            } catch (\Throwable) {
+                $this->readWatchRefused = true;
+                return false;
+            } finally {
+                restore_error_handler();
+            }
+        }
+
+        try {
+            return $this->readWatch->wait(self::$pollNow ??= Duration::fromSeconds(0), 1) !== [];
+        } catch (PollException) {
+            return false;
+        }
+    }
+
+    /** Drop the idle check's watch; the next socket gets a new one. */
+    private function forgetReadWatch(): void
+    {
+        $this->readWatch = null;
+        $this->readWatchRefused = false;
+        $this->lastReadFull = false;
     }
 
     /** An open MULTI or WATCH is never continued on a new socket: refuse the next command once. */

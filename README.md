@@ -561,7 +561,10 @@ make sentinel-down    # tears down manually
 - Before each command the client checks, like phpredis, whether the server
   closed an idle connection, so the command goes out once on a new one
   instead of into a dead socket. The cost is one non-blocking system call
-  (`stream_select()` with a zero timeout) per command. The check is skipped
+  (PHP 8.6 `Io\Poll`, poll(2) backend, zero timeout) per command. On Linux
+  this is slightly cheaper than `stream_select()` (about 230 ns against
+  310 ns per check); on macOS an idle poll costs about 6 microseconds, which
+  only matters for local development. The check is skipped
   inside `MULTI` / `WATCH` (the next command fails instead) and after a
   caller-set connection state such as `SELECT` or `CLIENT SETNAME`.
 - Cross-slot multi-key commands (`MGET`, `MSET`, transactions) and

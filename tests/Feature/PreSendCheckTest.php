@@ -28,9 +28,32 @@ final class PreSendCheckTest extends TestCase
         }
     }
 
+    private ?string $certPath = null;
+
     protected function tearDown(): void
     {
         $this->server?->stop();
+        if ($this->certPath !== null) {
+            @unlink($this->certPath);
+        }
+    }
+
+    private static function readWatch(Resp3Client $client): ?object
+    {
+        return (new \ReflectionProperty($client, 'readWatch'))->getValue($client);
+    }
+
+    /** Self-signed certificate and key for 127.0.0.1 in one PEM file. */
+    private function certificate(): string
+    {
+        $key = openssl_pkey_new(['private_key_bits' => 2048]);
+        $cert = openssl_csr_sign(openssl_csr_new(['commonName' => '127.0.0.1'], $key), null, $key, 1);
+        openssl_x509_export($cert, $certPem);
+        openssl_pkey_export($key, $keyPem);
+        $this->certPath = tempnam(sys_get_temp_dir(), 'r3-cert-');
+        file_put_contents($this->certPath, $certPem . $keyPem);
+
+        return $this->certPath;
     }
 
     /** @param list<list<string>> $connections */
@@ -188,5 +211,60 @@ final class PreSendCheckTest extends TestCase
             $this->fail('The named socket was swapped for an unnamed one');
         } catch (ConnectionException) {
         }
+    }
+
+    public function test_the_idle_check_keeps_one_poll_watch_per_socket_and_drops_it_with_the_socket(): void
+    {
+        $client = $this->client([
+            [FakeRespServer::HELLO, "+PONG\r\n", "+PONG\r\n", '~'],
+            [FakeRespServer::HELLO, ":1\r\n", "+PONG\r\n"],
+        ]);
+        $this->assertSame('PONG', $client->command('PING'));
+        $this->assertNull(self::readWatch($client), 'no check runs before the first connect');
+
+        $this->assertSame('PONG', $client->command('PING'));
+        $first = self::readWatch($client);
+        $this->assertInstanceOf(\Io\Poll\Context::class, $first);
+        $this->server->waitFor('closed');
+
+        // The reused watch still sees the close; the drain drops the socket and the watch.
+        $this->assertSame(1, $client->command('INCR', 'counter'));
+        $this->assertSame(1, substr_count($this->server->received(), 'INCR'));
+        $this->assertNull(self::readWatch($client), 'the new socket has no watch until its first check');
+
+        $this->assertSame('PONG', $client->command('PING'));
+        $second = self::readWatch($client);
+        $this->assertInstanceOf(\Io\Poll\Context::class, $second);
+        $this->assertNotSame($first, $second);
+
+        $client->close();
+        $this->assertNull(self::readWatch($client));
+    }
+
+    /**
+     * The reply and a push share one TLS record larger than the read buffer:
+     * after the reply, OpenSSL holds the rest of the push, which the socket
+     * descriptor does not show. The check must still read it before writing.
+     */
+    public function test_push_held_by_openssl_behind_a_tls_reply_is_delivered_before_the_next_write(): void
+    {
+        $push = ">2\r\n\$4\r\nnote\r\n\$12000\r\n" . str_repeat('x', 12000) . "\r\n";
+        $this->server = new FakeRespServer([[FakeRespServer::HELLO, "+PONG\r\n" . $push, ":1\r\n"]], $this->certificate());
+        $client = new Resp3Client(
+            host: '127.0.0.1',
+            port: $this->server->port,
+            tls: true,
+            timeout: 3.0,
+            tlsOptions: ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true],
+        );
+
+        $seenBeforeWrite = [];
+        $client->setPushListener(function (PushMessage $push) use (&$seenBeforeWrite): void {
+            $seenBeforeWrite[] = !str_contains($this->server->received(), 'INCR');
+        });
+        $this->assertSame('PONG', $client->command('PING'));
+
+        $this->assertSame(1, $client->command('INCR', 'counter'));
+        $this->assertSame([true], $seenBeforeWrite, 'the push was handed over by the check, before INCR went out');
     }
 }

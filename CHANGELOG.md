@@ -5,9 +5,19 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
-## [Unreleased]
+## [0.9.1] - 2026-11-27
 
-Nothing yet.
+### Changed
+
+- The idle check before each command (the phpredis-style liveness check)
+  uses PHP 8.6 `Io\Poll` (`Io\Poll\Context` on the poll(2) backend with a
+  `StreamPollHandle`) instead of a zero-timeout `stream_select()`. One
+  watch is kept per socket and dropped on close or reconnect; no kernel
+  object is held, so a fork inherits nothing. Data, EOF and hangup count
+  as readable as before, a failed or interrupted wait skips the check as
+  before. A TLS socket whose last read filled the buffer is treated as
+  readable, because `Io\Poll` does not see bytes OpenSSL still holds. An idle poll costs about 6 microseconds on macOS, so the
+  gain is Linux only.
 
 ## [0.9.0] - 2026-11-22
 
@@ -650,7 +660,8 @@ driver backed by the [ext-resp3][php-resp3] C parser.
 - No Pub/Sub (`subscribe`, `psubscribe` throw `BadMethodCallException`).
 - No connection pooling beyond `STREAM_CLIENT_PERSISTENT`.
 
-[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.6.1...v0.7.0

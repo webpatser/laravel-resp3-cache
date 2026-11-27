@@ -12,6 +12,9 @@ namespace Resp3\Laravel\Tests\Support;
  * connection in the script is accepted. The child exits after the last one
  * (or after a 15 second safety timeout).
  *
+ * With a certificate it serves TLS; a reply is then written as one TLS
+ * record when it fits in one (16 KiB).
+ *
  * Two markers change that: a reply starting with "!" is sent unprompted
  * (after a short pause, without waiting for the client to write), and the
  * reply "~" closes the connection. Everything the client wrote is kept and
@@ -34,8 +37,11 @@ final class FakeRespServer
 
     public readonly int $port;
 
-    /** @param list<list<string>> $connections */
-    public function __construct(array $connections)
+    /**
+     * @param list<list<string>> $connections
+     * @param string|null $tlsCert PEM file (certificate and key) to serve TLS with instead of plain TCP.
+     */
+    public function __construct(array $connections, ?string $tlsCert = null)
     {
         $script = tempnam(sys_get_temp_dir(), 'r3-fake-');
         file_put_contents($script, self::childScript());
@@ -44,7 +50,7 @@ final class FakeRespServer
         $this->eventPath = tempnam(sys_get_temp_dir(), 'r3-fakeevt-');
 
         $this->process = proc_open(
-            [PHP_BINARY, $script, base64_encode(json_encode($connections, JSON_THROW_ON_ERROR)), $this->logPath, $this->eventPath],
+            [PHP_BINARY, $script, base64_encode(json_encode($connections, JSON_THROW_ON_ERROR)), $this->logPath, $this->eventPath, $tlsCert ?? ''],
             [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $this->pipes,
         );
@@ -124,7 +130,9 @@ final class FakeRespServer
         return <<<'PHP'
         <?php
         $connections = json_decode(base64_decode($argv[1]), true);
-        $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+        $cert = $argv[4] ?? '';
+        $context = stream_context_create($cert === '' ? [] : ['ssl' => ['local_cert' => $cert, 'verify_peer' => false]]);
+        $server = stream_socket_server(($cert === '' ? 'tcp' : 'tls') . '://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
         if ($server === false) { fwrite(STDERR, "bind failed: $errstr\n"); exit(1); }
         $name = stream_socket_get_name($server, false);
         echo substr($name, strrpos($name, ':') + 1), "\n";
