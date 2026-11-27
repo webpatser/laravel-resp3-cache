@@ -455,7 +455,7 @@ final class ClientSideCache
         }
 
         $expected = $this->config->prefixesFor($this->storePrefix);
-        $actual = is_array($info['prefixes'] ?? null) ? array_map('strval', $info['prefixes']) : [];
+        $actual = is_array($info['prefixes'] ?? null) ? array_map(strval(...), $info['prefixes']) : [];
         sort($expected);
         sort($actual);
 

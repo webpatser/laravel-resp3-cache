@@ -83,7 +83,7 @@ final class TrackingConfig
         return new self(
             enabled: self::bool($config['enabled'] ?? false),
             mode: strtolower((string) ($config['mode'] ?? self::MODE_OPTIN)),
-            prefixes: array_values(array_map('strval', is_array($prefixes) ? $prefixes : [$prefixes])),
+            prefixes: array_values(array_map(strval(...), is_array($prefixes) ? $prefixes : [$prefixes])),
             noloop: self::bool($config['noloop'] ?? false),
             localStore: strtolower((string) ($config['local_store'] ?? self::STORE_AUTO)),
             localTtl: max(0, (int) ($config['local_ttl'] ?? 60)),

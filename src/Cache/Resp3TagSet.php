@@ -108,7 +108,7 @@ class Resp3TagSet extends RedisTagSet
     private static function memberNames(array $members): array
     {
         if (!array_is_list($members)) {
-            return array_map('strval', array_keys($members));
+            return array_map(strval(...), array_keys($members));
         }
 
         $names = [];

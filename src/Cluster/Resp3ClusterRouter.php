@@ -192,7 +192,7 @@ final class Resp3ClusterRouter
     /** Sleep for the current delay, then double it (capped at 200 ms). */
     private function backoff(int &$delayMs): void
     {
-        usleep($delayMs * 1000);
+        usleep(clamp($delayMs, 10, 200) * 1000);
         $delayMs = min($delayMs * 2, 200);
     }
 
@@ -255,7 +255,7 @@ final class Resp3ClusterRouter
         if ($keys === []) {
             return [];
         }
-        $keys = array_map('strval', array_values($keys));
+        $keys = array_map(strval(...), array_values($keys));
 
         /** @var array<int, list<int>> $positions slot -> key positions, slots in first-seen order */
         $positions = [];

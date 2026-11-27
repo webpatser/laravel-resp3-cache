@@ -5,6 +5,15 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
+## [0.9.2] - 2026-11-27
+
+### Changed
+
+- String callables (`array_map('strval', ...)`) are first-class callables
+  (`strval(...)`), which PHP 8.6 compiles to a loop.
+- The cluster retry backoff sleep is wrapped in `clamp()` with the bounds
+  the backoff already used (10 ms start, 200 ms cap).
+
 ## [0.9.1] - 2026-11-27
 
 ### Changed
@@ -660,7 +669,7 @@ driver backed by the [ext-resp3][php-resp3] C parser.
 - No Pub/Sub (`subscribe`, `psubscribe` throw `BadMethodCallException`).
 - No connection pooling beyond `STREAM_CLIENT_PERSISTENT`.
 
-[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.9.2...HEAD
 [0.9.1]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/webpatser/laravel-resp3-cache/compare/v0.7.0...v0.8.0
